@@ -4,15 +4,15 @@ Larped is a Windows x64 build of [Larp](https://github.com/larpcity/larp), a com
 
 ## Install on Windows
 
-1. Download and extract the **Windows FULL** package for your GPU from [upstream Larp Releases](https://github.com/larpcity/larp/releases). This provides the launcher, D3D12 runtime, and vendor upscaling libraries. Keep the whole folder together.
-2. Download [Larped-Windows-x64.zip](https://github.com/Rei-SU/Larped/releases/latest/download/Larped-Windows-x64.zip). Close Larp, then extract the ZIP into the folder that contains `configure.cmd`. Allow it to replace `bin\larp.exe`. Install the matching replacement shaders before launching. You can download them in the next section or build them from source.
-3. Run `configure.cmd` and point it at your own unpacked game folder. It should contain `game_scarlett_master.exe` and the associated game files.
-4. On NVIDIA, open PowerShell as administrator in the Larp folder. Set the shader heap to 2048 MiB for a card with at least 12 GB VRAM, or 1024 MiB for an 8–10 GB card.
-   ```powershell
-   & .\bin\larp.exe nv-profile --mb 2048
-   & .\bin\larp.exe nv-profile
-   ```
-5. Start `series-s.cmd` for a lighter profile or `series-x.cmd` for the higher-quality profile. The game may hold input at the menu while it warms its pipeline cache.
+1. Download and extract [Larped-Ready-to-Play.zip](https://github.com/Rei-SU/Larped/releases/latest/download/Larped-Ready-to-Play.zip). The ZIP includes Larped, the matching replacement shaders, and the DLSS Frame Generation launchers.
+2. Double-click **`Play-DLSS-FG.cmd`** for Series X or **`Play-DLSS-FG-Series-S.cmd`** for the lighter profile. On the first run, paste the path to your own unpacked game folder. The folder should contain `game_scarlett_master.exe` and the associated game files.
+3. The launcher downloads and checks approximately 530 MiB of D3D12, DLSS, Streamline, and SM86 dependencies on the first run. It remembers the game path and reuses those files on subsequent launches. The game may hold input at the menu while it warms its pipeline cache.
+
+Use this launcher on a supported RTX 20- or 30-series GPU with hardware-accelerated GPU scheduling enabled and an R580-or-newer NVIDIA driver. It starts with DLSS upscaling and 2× frame generation. Use `F10` to choose the DLSS upscaling quality.
+
+If you need to set the NVIDIA shader heap, run `Play-DLSS-FG.cmd -SetupOnly -SetShaderHeapMB 2048` once for a card with at least 12 GB VRAM. Use `1024` for an 8–10 GB card. Larp can request administrator approval when applying the profile.
+
+The [executable-only update](https://github.com/Rei-SU/Larped/releases/latest/download/Larped-Windows-x64.zip) and the separate shader pack remain available for existing installations.
 
 ## Optional downloads for shaders and runtime cache
 
@@ -27,32 +27,15 @@ Open the [Windows release downloads](https://github.com/Rei-SU/Larped/releases/l
 - **Translated shader cache** (`Larped-Translated-Shader-Cache-part*.zip`). Download all of these parts to reuse translated shaders and the recorded pipeline list. Use the matching Larped build and game revision. The driver still compiles pipelines whose driver blobs are unavailable or incompatible.
 - **Driver pipeline cache** (`Larped-Driver-Pipeline-Cache-RTX3090-621.47-part*.zip`). Optional. This set was made on Windows with an RTX 3090, driver 621.47, and PIX disabled. Larp also checks the Windows adapter instance, so even another RTX 3090 with the same driver may ignore these files. Use this set for an exact matching cache identity. Leave Larp's cache folder names as shipped.
 
-Close Larp, rename your current `cache` folder if you want a rollback copy, and extract each downloaded ZIP into the folder containing `configure.cmd`. Each ZIP extracts independently under `cache\`. After extraction, `cache\shaders` should be present. With the optional driver set, the driver files also appear under `cache\pipelines\blobs-windows-v1-*`. If you use a custom cache location, copy the extracted `shaders` and `pipelines` folders to the locations configured for your launch. The [manifest](https://github.com/Rei-SU/Larped/releases/latest/download/Runtime-Cache-Manifest.json) lists the parts and their SHA-256 checksums.
+Close Larp, rename your current `cache` folder if you want a rollback copy, and extract each downloaded ZIP into the folder containing `Play-DLSS-FG.cmd`. Each ZIP extracts independently under `cache\`. After extraction, `cache\shaders` should be present. With the optional driver set, the driver files also appear under `cache\pipelines\blobs-windows-v1-*`. If you use a custom cache location, copy the extracted `shaders` and `pipelines` folders to the locations configured for your launch. The [manifest](https://github.com/Rei-SU/Larped/releases/latest/download/Runtime-Cache-Manifest.json) lists the parts and their SHA-256 checksums.
 
 To reuse a cache **you already built**, close Larp and keep a copy of the `cache` folder from your runtime. On the same configuration and Larped build, you can restore its `shaders` and `pipelines` folders into the configured cache directory before launching. Keep `data` separate because it holds saves and settings. Larp checks cache compatibility and recompiles entries it cannot use.
 
-## Optional SM86 frame generation
-
-Follow the [SM86 setup notes](docs/environment-variables.md#display-hdr-upscaling--frame-generation) for the external proxy and Streamline SDK. Use matching components and disable any other MFG unlocker. From the configured Larp folder, this example launches Series X with 2× generation. Adjust the paths to your installation.
-
-```powershell
-$env:LARP_GAME_DIR = 'D:\Game'
-$env:LARP_CACHE_DIR = Join-Path (Get-Location).Path 'cache'
-$env:LARP_DATA_DIR = Join-Path (Get-Location).Path 'data'
-$env:LARP_DLSS_PATH = Join-Path (Get-Location).Path 'bin\dlss'
-$env:LARP_DLSSG_SM86_DIR = 'C:\Mods\dlssg-for-sm86'
-$env:LARP_STREAMLINE_DIR = 'C:\Mods\streamline\bin\x64'
-$env:LARP_FG_BACKEND = 'streamline'
-$env:LARP_FRAME_GENERATOR = 'dlss'
-$env:LARP_FRAME_GENERATION = '2x'
-$env:LARP_MFG_UNLOCKER = '0'
-Remove-Item Env:LARP_MFG_UNLOCKER_DLL -ErrorAction SilentlyContinue
-& .\bin\larp.exe run (Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe') --execute --console series-x -- -skipToIIS
-```
+To change which copy of the game the launcher uses, run `Play-DLSS-FG.cmd -GameDir "D:\Game"` once with the new path.
 
 ## Build from source
 
-Install the Rust MSVC toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), the Visual Studio C++ build tools, and a Windows SDK with `dxc.exe`. Run `cargo build --release -p larp`. The executable is written to `target\release\larp.exe` and the replacement shaders to `target\shader-replace`. Copy both to the FULL runtime as described above.
+Install the Rust MSVC toolchain specified in [rust-toolchain.toml](rust-toolchain.toml), the Visual Studio C++ build tools, and a Windows SDK with `dxc.exe`. Run `cargo build --release -p larp`. Copy `target\release\larp.exe` and the `target\shader-replace` folder into `bin\` in your installation. Copy the files from [`launchers/`](launchers/) to the installation root, then run `Play-DLSS-FG.cmd`.
 
 See the [setup guide](docs/setup-and-quickstart.md), [controls](docs/controls-and-input.md), [troubleshooting guide](docs/troubleshooting-and-crashes.md), and [environment-variable reference](docs/environment-variables.md) for more detail.
 
