@@ -2434,6 +2434,28 @@ fn create() -> windows::core::Result<Host> {
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    if let Some(luid) = crate::slfg::supported_sm86_adapter() {
+        // SAFETY: DXGI resolves the CUDA adapter's LUID to a live adapter.
+        let preferred = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+                .and_then(|adapter| {
+                    let mut device: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                    let device = device.ok_or_else(windows::core::Error::empty)?;
+                    enhanced_barriers(&device)?;
+                    Ok(device)
+                })
+        };
+        match preferred {
+            Ok(device) => {
+                crate::mfg::set_device_adapter(luid);
+                tracing::info!("host device: using CUDA device 0 for DLSS-G SM86");
+                return Ok(device);
+            }
+            Err(error) => tracing::warn!(%error, "DLSS-G SM86 adapter failed; selecting the normal D3D12 adapter"),
+        }
+    }
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;

@@ -17,6 +17,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(windows)]
+mod sm86;
+
 /// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
@@ -174,6 +177,28 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
 
 fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle::mfg::Arch) -> bool {
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
+}
+
+fn sm86_request(backend: Option<&str>, mfg_requested: bool) -> Result<(), &'static str> {
+    if !backend.is_some_and(|value| {
+        value.trim().eq_ignore_ascii_case("streamline") || value.trim().eq_ignore_ascii_case("sl")
+    }) {
+        return Err("set LARP_FG_BACKEND=streamline");
+    }
+    if mfg_requested {
+        return Err("turn off LARP_MFG_UNLOCKER and clear LARP_MFG_UNLOCKER_DLL");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sm86_requires_streamline_and_excludes_the_mfg_unlocker() {
+    assert!(sm86_request(Some("streamline"), false).is_ok());
+    assert!(sm86_request(Some(" SL "), false).is_ok());
+    assert!(sm86_request(Some("ngx"), false).is_err());
+    assert!(sm86_request(None, false).is_err());
+    assert!(sm86_request(Some("streamline"), true).is_err());
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
@@ -343,6 +368,16 @@ pub fn load_mods() {
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LARP_DLSSG_SM86_DIR").filter(|dir| !dir.is_empty()) {
+        let backend = std::env::var("LARP_FG_BACKEND").ok();
+        let result = sm86_request(backend.as_deref(), mfg_asked())
+            .map_err(anyhow::Error::msg)
+            .and_then(|()| sm86::load(Path::new(&dir)));
+        if let Err(error) = result {
+            tracing::warn!(%error, "DLSS-G SM86 add-on unavailable");
+        }
+    }
     load_mfg();
     load_winmm(host.shown_as());
     load_mods();

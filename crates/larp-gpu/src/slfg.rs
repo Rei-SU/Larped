@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
@@ -95,6 +96,21 @@ fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// [`prefer`] was called.
 static PREFERRED: AtomicBool = AtomicBool::new(false);
+
+static SM86_ADAPTER: OnceLock<LUID> = OnceLock::new();
+
+/// The CUDA adapter used by the loaded dlssg_for_sm86 proxy. Set before slInit.
+pub fn set_sm86_adapter(luid: u64) {
+    let _ = SM86_ADAPTER.set(LUID { LowPart: luid as u32, HighPart: (luid >> 32) as i32 });
+}
+
+pub(crate) fn sm86_adapter() -> Option<LUID> {
+    SM86_ADAPTER.get().copied()
+}
+
+pub(crate) fn supported_sm86_adapter() -> Option<LUID> {
+    sm86_adapter().filter(|_| SUPPORTED.load(Acquire))
+}
 
 /// Picks the Streamline backend without `LARP_FG_BACKEND`: `larp run` does
 /// when MFG Unlocker is asked for, the variable is not set and
@@ -372,11 +388,14 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+fn default_adapter() -> Option<(String, LUID)> {
     // SAFETY: plain factory and adapter queries.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
+        let adapter = match sm86_adapter() {
+            Some(luid) => factory.cast::<IDXGIFactory4>().ok()?.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok()?,
+            None => factory.EnumAdapters1(0).ok()?,
+        };
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
@@ -548,6 +567,16 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if !SUPPORTED.load(Acquire) {
         return None;
+    }
+    if let Some(expected) = sm86_adapter() {
+        // SAFETY: the live native device.
+        let actual = unsafe { device.GetAdapterLuid() };
+        if expected.LowPart != actual.LowPart || expected.HighPart != actual.HighPart {
+            let why = "DLSS-G SM86 requires the D3D12 device and CUDA device 0 to use the same adapter";
+            tracing::warn!("{why}");
+            let _ = WHY_NOT.set(why.to_owned());
+            return None;
+        }
     }
     let sl = SL.get()?;
     // SAFETY: the native device.
@@ -932,6 +961,13 @@ pub(crate) fn after_present() {
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
         return;
+    }
+    if sm86_adapter().is_some() && state.num_frames_actually_presented > 1 {
+        once!(
+            info,
+            shown = state.num_frames_actually_presented,
+            "DLSS-G SM86: Streamline reported generated frames on a present"
+        );
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
