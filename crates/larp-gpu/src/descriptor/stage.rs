@@ -416,18 +416,75 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// Releasable objects moved out of `ORDER` so their resources drop after
+/// unlocking. A single retirement needs no temporary allocation.
+enum Ready {
+    None,
+    One(Ended),
+    Many(Vec<Ended>),
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn one_ready_view_stays_inline_and_equal_stamp_waits() {
+        let mut order = Order {
+            serial: 2,
+            live: BTreeSet::from([2]),
+            ended: VecDeque::from([(1, Ended::Set(SetInner::default())), (2, Ended::Set(SetInner::default()))]),
+        };
+
+        assert!(matches!(order.ready(), Ready::One(_)));
+        assert!(matches!(order.ready(), Ready::None));
+        assert_eq!(order.ended.front().map(|(stamp, _)| *stamp), Some(2));
+        order.live.clear();
+        assert!(matches!(order.ready(), Ready::One(_)));
+        assert!(order.ended.is_empty());
+    }
+
+    #[test]
+    fn retirement_burst_preserves_fifo_and_the_blocked_suffix() {
+        let count = WAITING_MOST + 1;
+        let mut order = Order {
+            serial: count as u64,
+            live: BTreeSet::from([count as u64]),
+            ended: (0..=count).map(|i| {
+                let slots = Vec::with_capacity(usize::from(i == 0));
+                (i as u64, Ended::Set(SetInner { slots, ..Default::default() }))
+            }).collect(),
+        };
+
+        let Ready::Many(batch) = order.ready() else { panic!("a burst should use a batch") };
+        assert_eq!(batch.len(), count);
+        assert_eq!(batch.capacity(), count);
+        assert!(matches!(&batch[0], Ended::Set(inner) if inner.slots.capacity() == 1));
+        assert!(matches!(&batch[1], Ended::Set(inner) if inner.slots.capacity() == 0));
+        assert_eq!(order.ended.len(), 1);
+        assert_eq!(order.ended.front().map(|(stamp, _)| *stamp), Some(count as u64));
+    }
+}
+
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
-    fn ready(&mut self) -> Vec<Ended> {
+    fn ready(&mut self) -> Ready {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
-        while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-            if let Some((_, ended)) = self.ended.pop_front() {
-                ready.push(ended);
-            }
+        let releasable = |(stamp, _): &(u64, Ended)| *stamp < oldest;
+        if !self.ended.front().is_some_and(releasable) {
+            return Ready::None;
         }
-        ready
+        if !self.ended.get(1).is_some_and(releasable) {
+            let (_, ended) = self.ended.pop_front().expect("releasable front entry");
+            return Ready::One(ended);
+        }
+        // Stamps are nondecreasing. Reserve the releasable prefix in one
+        // allocation while holding the lock shared by the recording threads.
+        let count = self.ended.partition_point(releasable);
+        let mut batch = Vec::with_capacity(count);
+        batch.extend(self.ended.drain(..count).map(|(_, ended)| ended));
+        Ready::Many(batch)
     }
 }
 
@@ -510,11 +567,12 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
-    } else {
-        drop(ready);
+fn let_go(ready: Ready) {
+    match ready {
+        Ready::None => {}
+        Ready::One(ended) => drop(ended),
+        Ready::Many(batch) if batch.len() >= REAPED_FROM => crate::host::reap_now(0, batch),
+        Ready::Many(batch) => drop(batch),
     }
 }
 
