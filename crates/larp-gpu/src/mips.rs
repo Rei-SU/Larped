@@ -1107,6 +1107,10 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    if let Some(Op::Upload { into, .. }) = &d.upload {
+        // Allocate outside the handles' lock and before publishing the copy.
+        into.prepare_mip_upload();
+    }
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
