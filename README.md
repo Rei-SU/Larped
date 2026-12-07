@@ -14,11 +14,20 @@ Larped is a Windows x64 build of [Larp](https://github.com/larpcity/larp), a com
    ```
 5. Start `series-s.cmd` for a lighter profile or `series-x.cmd` for the higher-quality profile. The game may hold input at the menu while it warms its pipeline cache.
 
-## Optional download for precompiled shaders
+## Optional downloads for shaders and runtime cache
 
 Download [Larped-Precompiled-Shaders.zip](https://github.com/Rei-SU/Larped/releases/latest/download/Larped-Precompiled-Shaders.zip) from the same release as the executable. Extract it into the Larp folder so you get `bin\shader-replace`. Keep the nested directories in the archive. If `bin\shader-replace` already exists, move that folder aside before extracting so the new pack uses a consistent set of files. The standard launchers pick it up automatically.
 
 This download contains the project’s compiled replacement shaders and their metadata. It saves the local DXC build step. Expect a first-run warm-up while Larp translates the game’s shaders and the graphics driver creates pipelines. NVIDIA driver blobs are scoped to the GPU, driver, and capture configuration. An update can also invalidate shader or pipeline entries.
+
+### Reuse the preloaded runtime cache
+
+Open the [Windows release downloads](https://github.com/Rei-SU/Larped/releases/latest). Choose the files that suit your setup.
+
+- **Translated shader cache** (`Larped-Translated-Shader-Cache-part*.zip`). Download all of these parts to reuse translated shaders and the recorded pipeline list. Use the matching Larped build and game revision. The driver still compiles pipelines whose driver blobs are unavailable or incompatible.
+- **Driver pipeline cache** (`Larped-Driver-Pipeline-Cache-RTX3090-621.47-part*.zip`). Optional. This set was made on Windows with an RTX 3090, driver 621.47, and PIX disabled. Larp also checks the Windows adapter instance, so even another RTX 3090 with the same driver may ignore these files. Use this set for an exact matching cache identity. Leave Larp's cache folder names as shipped.
+
+Close Larp, rename your current `cache` folder if you want a rollback copy, and extract each downloaded ZIP into the folder containing `configure.cmd`. Each ZIP extracts independently under `cache\`. After extraction, `cache\shaders` should be present. With the optional driver set, the driver files also appear under `cache\pipelines\blobs-windows-v1-*`. If you use a custom cache location, copy the extracted `shaders` and `pipelines` folders to the locations configured for your launch. The [manifest](https://github.com/Rei-SU/Larped/releases/latest/download/Runtime-Cache-Manifest.json) lists the parts and their SHA-256 checksums.
 
 To reuse a cache **you already built**, close Larp and keep a copy of the `cache` folder from your runtime. On the same configuration and Larped build, you can restore its `shaders` and `pipelines` folders into the configured cache directory before launching. Keep `data` separate because it holds saves and settings. Larp checks cache compatibility and recompiles entries it cannot use.
 
