@@ -3,7 +3,8 @@
 //! present, the frame event wait, the layer's places around a submission
 //! ([`enter`]), the stages of a submission one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
-//! ([`within`], [`host`]).
+//! ([`within`], [`host`]). With `LARP_SLOW_SUBMIT_MS`, the same submit
+//! stages also go to the log for calls exceeding that many milliseconds.
 //!
 //! A place entered is a zone until its guard goes; a stage is a zone from
 //! its [`to`] until the next one or the end of the place it is in. A place
@@ -13,6 +14,7 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -84,9 +86,123 @@ pub(crate) enum Kind {
     Host,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_timing_accumulates_repeated_stages_and_the_final_stage() {
+        let start = Instant::now();
+        let millis = Duration::from_millis;
+        let mut timing = SlowSubmit::new(start, 0, 3, 7);
+        timing.advance(Place::Steps, start + millis(2));
+        timing.advance(Place::Preludes, start + millis(11));
+        timing.advance(Place::Steps, start + millis(14));
+        timing.advance(Place::Execute, start + millis(25));
+        timing.advance(Place::Execute, start + millis(33));
+
+        assert_eq!(timing.elapsed[Place::Lock as usize], millis(2));
+        assert_eq!(timing.elapsed[Place::Steps as usize], millis(20));
+        assert_eq!(timing.elapsed[Place::Preludes as usize], millis(3));
+        assert_eq!(timing.elapsed[Place::Execute as usize], millis(8));
+        assert_eq!(timing.elapsed.iter().sum::<Duration>(), millis(33));
+    }
+}
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    static SLOW: RefCell<Vec<SlowSubmit>> = const { RefCell::new(Vec::new()) };
+}
+
+// `Place` starts with the submission stages, in this order.
+const SUBMIT_STAGES: [&str; Place::Queue as usize] = [
+    "lock", "plan", "blocked", "sweep", "begin", "write-watch", "steps", "preludes", "flush",
+    "snapshots", "pieces-send", "texture-send", "small-send", "card-before", "execute", "after", "sync",
+];
+
+fn slow_limit() -> Option<Duration> {
+    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let ms: u64 = std::env::var("LARP_SLOW_SUBMIT_MS").ok()?.trim().parse().ok()?;
+        (ms > 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+pub(crate) struct QueueCall {
+    started: Instant,
+    limit: Duration,
+    frame: u64,
+    lists: u32,
+}
+
+/// Times the whole title call, including work outside `Host::submit`.
+pub(crate) fn queue_call(lists: u32) -> Option<QueueCall> {
+    let limit = slow_limit()?;
+    Some(QueueCall { started: Instant::now(), limit, frame: crate::frame::current(), lists })
+}
+
+impl Drop for QueueCall {
+    fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if total >= self.limit {
+            tracing::info!(frame = self.frame, lists = self.lists,
+                "slow ExecuteCommandLists: {:.2} ms total", total.as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+struct SlowSubmit {
+    started: Instant,
+    since: Instant,
+    stage: Place,
+    elapsed: [Duration; SUBMIT_STAGES.len()],
+    queue: usize,
+    lists: usize,
+    frame: u64,
+}
+
+impl SlowSubmit {
+    fn new(now: Instant, queue: usize, lists: usize, frame: u64) -> Self {
+        Self { started: now, since: now, stage: Place::Lock, elapsed: [Duration::ZERO; SUBMIT_STAGES.len()], queue, lists, frame }
+    }
+
+    fn advance(&mut self, next: Place, now: Instant) {
+        self.elapsed[self.stage as usize] += now.duration_since(self.since);
+        self.stage = next;
+        self.since = now;
+    }
+}
+
+struct SlowScope {
+    limit: Duration,
+}
+
+impl SlowScope {
+    fn begin(queue: usize, lists: usize) -> Option<Self> {
+        let limit = slow_limit()?;
+        let timing = SlowSubmit::new(Instant::now(), queue, lists, crate::frame::current());
+        SLOW.with(|s| s.borrow_mut().push(timing));
+        Some(Self { limit })
+    }
+}
+
+impl Drop for SlowScope {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let Some(mut timing) = SLOW.with(|s| s.borrow_mut().pop()) else { return };
+        let total = now.duration_since(timing.started);
+        if total < self.limit {
+            return;
+        }
+        timing.advance(timing.stage, now);
+        let stages = SUBMIT_STAGES.iter().zip(timing.elapsed)
+            .filter(|(_, time)| *time >= Duration::from_micros(100))
+            .map(|(name, time)| format!("{name}={:.2}", time.as_secs_f64() * 1000.0))
+            .collect::<Vec<_>>().join(" ");
+        tracing::info!(frame = timing.frame, queue = timing.queue, lists = timing.lists,
+            "slow submission: {:.2} ms total; stages in ms: {stages}", total.as_secs_f64() * 1000.0);
+    }
 }
 
 fn of(place: Place) -> Zone {
@@ -129,26 +245,28 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    _slow: Option<SlowScope>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _slow: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _slow: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
-pub(crate) fn submission() -> Opened {
+pub(crate) fn submission(queue: usize, lists: usize) -> Opened {
+    let slow = SlowScope::begin(queue, lists);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _slow: slow };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _slow: slow }
 }
 
 impl Drop for Opened {
@@ -167,6 +285,13 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if (place as usize) < SUBMIT_STAGES.len() && slow_limit().is_some() {
+        SLOW.with(|s| {
+            if let Some(timing) = s.borrow_mut().last_mut() {
+                timing.advance(place, Instant::now());
+            }
+        });
+    }
     if !larp_tracy::ON {
         return;
     }

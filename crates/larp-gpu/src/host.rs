@@ -9967,7 +9967,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
-        let _zones = crate::submitzones::submission();
+        let _zones = crate::submitzones::submission(queue, runs.len());
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
