@@ -19,13 +19,9 @@ The SM86 launchers target RTX 30-series cards and use NVIDIA DLSS Frame Generati
 
 If you need to set the NVIDIA shader heap, run `Configure.cmd -SetShaderHeapMB 2048` for a card with at least 12 GB VRAM. Use `1024` for an 8–10 GB card. Larp can request administrator approval when applying the profile.
 
-## Optional downloads for shaders and runtime cache
+## Reuse the preloaded runtime cache
 
-The Windows FULL archive includes the precompiled replacement shaders. The separate [replacement shader ZIP](https://github.com/Rei-SU/Larped/releases/latest/download/Larped-Precompiled-Shaders.zip) is available if you need to restore `bin\shader-replace` on an existing installation.
-
-This download contains the project’s compiled replacement shaders and their metadata. It saves the local DXC build step. Expect a first-run warm-up while Larp translates the game’s shaders and the graphics driver creates pipelines. NVIDIA driver blobs are scoped to the GPU, driver, and capture configuration. An update can also invalidate shader or pipeline entries.
-
-### Reuse the preloaded runtime cache
+The FULL archive already includes the compiled replacement shaders. Expect a first-run warm-up while Larp translates the game’s shaders and the graphics driver creates pipelines. The optional runtime-cache downloads can reuse compatible work from an earlier run.
 
 Open the [Windows release downloads](https://github.com/Rei-SU/Larped/releases/latest). Choose the files that suit your setup.
 
