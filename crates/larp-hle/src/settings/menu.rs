@@ -484,6 +484,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
+            super::refresh_resolution_monitor();
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
@@ -881,7 +882,12 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let effect = opt.when(s.live);
+    let when = match effect {
+        When::Reset if matches!(def.target, larp_game::settings::Target::OutputSize { .. }) => {
+            super::queue_resolution(opt, to, true);
+            "at the title's next frame reset".to_owned()
+        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -902,7 +908,12 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             }
             .to_owned()
         }
-        When::Start(why) => format!("at the next start ({why})"),
+        When::Start(why) => {
+            if matches!(def.target, larp_game::settings::Target::OutputSize { .. }) {
+                super::queue_resolution(opt, to, false);
+            }
+            format!("at the next start ({why})")
+        }
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",

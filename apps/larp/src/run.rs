@@ -191,26 +191,19 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    if let Some(res) = larp_hle::settings::requested_resolution() {
-        let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
-                let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
-                    .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
-                size
-            } else {
-                (3840, 2160)
-            };
-            // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
-        } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-        }
-    } else if matches!(console, Console::SeriesS) {
+    let resolution = larp_hle::settings::requested_resolution();
+    let series_s = matches!(console, Console::SeriesS);
+    let ultrawide = resolution.filter(|&size| larp_hle::settings::ultrawide_resolution(size));
+    let virtual_stage = if larp_hle::modules::d3d12x::virtual_hud() && let Some(size) = ultrawide {
+        anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+        let stage = larp_hle::modules::d3d12x::selected_virtual_size(size)
+            .context("HUD dimensions exceed supported texture limits")?;
+        crate::hud_virtual::install(image.base(), &hash, &original, size)?;
+        Some(stage)
+    } else {
+        None
+    };
+    if resolution.is_none() && series_s {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     drop(original);
@@ -239,16 +232,29 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
-        && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
-        && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
-        && crate::hooks::frame_reset_for_hud(image.base(), &mode)
-    {
-        crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
-    }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if !crate::live_resolution::install(&hash, image.base(), series_s, resolution)? {
+        if let Some(size) = ultrawide {
+            // SAFETY: the mapped image is live and no title thread has started.
+            unsafe {
+                crate::hooks::ultrawide_output(&hash, image.base(), series_s, size, virtual_stage.unwrap_or((3840, 2160)))?;
+            }
+            larp_core::set_native_output(Some(size));
+        } else if let Some(size) = resolution {
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, size);
+        }
+    }
+    if let Some(output) = ultrawide {
+        println!("resolution     native SDR display mode {}x{}", output.0, output.1);
+        if virtual_stage.is_some()
+            && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
+            && crate::hooks::frame_reset_for_hud(image.base(), &mode)
+        {
+            crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
+        }
+    }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.

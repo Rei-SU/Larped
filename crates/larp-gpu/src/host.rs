@@ -14486,7 +14486,7 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
-        if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
+        if larp_core::native_output() == Some(own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
@@ -14556,6 +14556,7 @@ impl Host {
                     tracing::info!(
                         width,
                         height,
+                        scene = ?own,
                         format = format.0,
                         frame,
                         "swap chain: buffers made again for another size or format"
@@ -14890,6 +14891,23 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Full bounds of the monitor containing the presentation window.
+pub fn shown_monitor_size() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: these calls query the monitor for the title's window.
+    if !unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool() {
+        return None;
+    }
+    let width = info.rcMonitor.right - info.rcMonitor.left;
+    let height = info.rcMonitor.bottom - info.rcMonitor.top;
+    (width > 0 && height > 0).then_some((width as u32, height as u32))
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {

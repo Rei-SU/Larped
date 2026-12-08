@@ -15,5 +15,18 @@ pub mod switch;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 
-/// Native ultrawide output selected and verified by the runner before GPU startup.
-pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NATIVE_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// Active native ultrawide output. Both dimensions are published together.
+pub fn native_output() -> Option<(u32, u32)> {
+    let value = NATIVE_OUTPUT.load(Ordering::Acquire);
+    (value != 0).then_some((value as u32, (value >> 32) as u32))
+}
+
+/// Called before startup or at the title's renderer reset boundary.
+pub fn set_native_output(output: Option<(u32, u32)>) {
+    let value = output.map_or(0, |(w, h)| u64::from(w) | (u64::from(h) << 32));
+    NATIVE_OUTPUT.store(value, Ordering::Release);
+}

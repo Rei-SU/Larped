@@ -258,7 +258,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if s.opts[o].menu_index() != to {
+            if !s.opts[o].menu_pick_selected(to) {
                 menu::change(s, o, s.opts[o].menu_pick(to));
             }
         }
@@ -822,7 +822,7 @@ fn view(s: &State) -> View {
             let options = (0..opt.menu_count()).map(|i| {
                 let pick = opt.menu_pick(i);
                 let text = if pick.is_none() { default_text.clone() } else { opt.display_text(pick) };
-                (with_size(s, opt, pick, text), opt.menu_index() == i)
+                (with_size(s, opt, pick, text), opt.menu_pick_selected(i))
             }).collect();
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {

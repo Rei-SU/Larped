@@ -331,9 +331,16 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
-    let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if taken != NOT_TAKEN && taken != asked_for() {
+        request_frame_reset();
+    }
+}
+
+/// Called on the title's render thread before the frame's end checks the flag.
+pub fn request_frame_reset() {
+    let request = RESET_REQUEST.load(Relaxed);
+    if request != 0 {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.

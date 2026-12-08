@@ -202,7 +202,7 @@ unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
     // The title passes a temporary stack copy in r8, leaving the cursor's
     // stored coordinates and its drawing unchanged.
     let at = unsafe { (*regs).r8 };
-    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
+    let Some(output) = larp_core::native_output() else { return };
     let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
         .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
     if !ptr_ok(at) { return; }
@@ -984,7 +984,7 @@ pub unsafe fn install(base: usize) {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
-    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
+    if larp_gpu::hud_layout::virtual_hud() && larp_core::native_output().is_some() {
         // SAFETY: this is a checked call site in the mapped image, before title threads start.
         if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
             tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");

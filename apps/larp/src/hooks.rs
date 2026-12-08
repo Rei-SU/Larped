@@ -119,7 +119,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -178,10 +178,12 @@ fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
 
 /// Replace the allocator's `mov ecx, immediate` with a read of a mutable
 /// size. The call stub preserves flags and has the same net stack effect.
-fn ui_pool_load_stub(address: usize) -> Vec<u8> {
-    let mut code = vec![0x48, 0xb9]; // mov rcx, address
+pub(crate) fn ui_pool_load_stub(address: usize, series_s: bool) -> Vec<u8> {
+    // The Series S size is loaded into eax, the Series X size into ecx.
+    let (reg, load) = if series_s { (0xb8, 0x00) } else { (0xb9, 0x09) };
+    let mut code = vec![0x48, reg];
     code.extend_from_slice(&(address as u64).to_le_bytes());
-    code.extend_from_slice(&[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
+    code.extend_from_slice(&[0x8b, load, 0xc3]);
     code
 }
 
@@ -189,7 +191,6 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
-    let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
         (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
@@ -198,9 +199,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     };
     // SAFETY: the caller holds the mapped retail image, identified above.
     unsafe {
-        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
-        anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
-            "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
+        let mode = sdr_mode_patch(base, output)?;
         let stock_scale = (2.0f32 / 3.0).to_le_bytes();
         anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
         anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
@@ -211,14 +210,11 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
         let jump = settings_copy_bytes()?;
         anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
-        let mut new_mode = stock_mode;
-        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
-        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
         let mut new_pool = stock_pool;
         new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
-        larp_loader::patch(mode, &stock_mode, &new_mode)?;
+        larp_loader::patch(mode.0, &mode.1, &mode.2)?;
         larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
         if let Some(address) = crate::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
@@ -232,13 +228,27 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
             // the stub is installed before title threads start.
             (address as *mut std::sync::atomic::AtomicU32)
                 .write(std::sync::atomic::AtomicU32::new(ui_pool_bytes_for_layout(legacy, output)));
-            larp_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address))?;
+            larp_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address, series_s))?;
             larp_loader::patch(check, &stock_check, &oversized_ok)?;
         } else {
             larp_loader::patch(pool, &stock_pool, &new_pool)?;
         }
     }
     Ok(())
+}
+
+/// The boot device looks up its output in a fixed SDR mode table.
+/// A renderer reset reads the settings block directly.
+pub(crate) unsafe fn sdr_mode_patch(base: usize, output: (u32, u32)) -> anyhow::Result<(usize, [u8; 16], [u8; 16])> {
+    let address = base + 0x0615_c100;
+    // SAFETY: the caller supplies the mapped, hash-verified retail image.
+    let stock = unsafe { (address as *const [u8; 16]).read_unaligned() };
+    anyhow::ensure!(blake3::hash(&stock).to_hex().as_str() ==
+        "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
+    let mut desired = stock;
+    desired[..4].copy_from_slice(&output.0.to_le_bytes());
+    desired[4..8].copy_from_slice(&output.1.to_le_bytes());
+    Ok((address, stock, desired))
 }
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
@@ -1083,6 +1093,9 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    if larp_hle::settings::resolution_pending() {
+        larp_hle::dlss::request_frame_reset();
+    }
     original(token)
 }
 
@@ -1738,10 +1751,15 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
 extern "system" fn reset_sizes() {
     larp_hle::dlss::resetting();
     crate::hud_virtual::resetting();
+    let resolution = crate::live_resolution::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
-    original()
+    original();
+    if let Some((width, height)) = resolution {
+        larp_hle::modules::d3d12x::set_present_size(width, height);
+        tracing::info!(width, height, "resolution: applied at the title's frame reset");
+    }
 }
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
@@ -2035,10 +2053,16 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { larp_hle::settings::applying(settings as *mut u8) };
+    // SAFETY: the same writable settings block has the boot output size.
+    unsafe { crate::live_resolution::boot_settings(settings as *const u8) };
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
     original(manager, settings, flag)
+}
+
+pub(crate) fn settings_apply_hooked() -> bool {
+    SETTINGS_APPLY.load(Ordering::Acquire) != 0
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics

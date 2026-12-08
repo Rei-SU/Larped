@@ -6469,7 +6469,7 @@ impl State {
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
+        let (width, height) = larp_core::native_output()?;
         if self.depth != 0 {
             return None;
         }

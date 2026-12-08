@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -41,6 +41,62 @@ pub(crate) use menu::{SWALLOW_MAX, Swallow};
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonitorAspect {
+    Standard,
+    Ultrawide,
+    SuperUltrawide,
+}
+
+static MONITOR_ASPECT: AtomicU8 = AtomicU8::new(MonitorAspect::Standard as u8);
+
+impl MonitorAspect {
+    fn of(size: Option<(u32, u32)>) -> Self {
+        match size {
+            Some((w, h)) if h != 0 && u64::from(w) * 9 >= u64::from(h) * 32 => Self::SuperUltrawide,
+            Some((w, h)) if h != 0 && u64::from(w) * 9 >= u64::from(h) * 21 => Self::Ultrawide,
+            _ => Self::Standard,
+        }
+    }
+
+    fn current() -> Self {
+        match MONITOR_ASPECT.load(Ordering::Relaxed) {
+            n if n == Self::SuperUltrawide as u8 => Self::SuperUltrawide,
+            n if n == Self::Ultrawide as u8 => Self::Ultrawide,
+            _ => Self::Standard,
+        }
+    }
+
+    fn allows(self, resolution: (u32, u32)) -> bool {
+        match Self::of(Some(resolution)) {
+            Self::Standard => true,
+            Self::Ultrawide => self != Self::Standard,
+            Self::SuperUltrawide => self == Self::SuperUltrawide,
+        }
+    }
+}
+
+/// Snapshot the active display before opening the menu, so its picker
+/// indices stay stable even when a window is dragged during an edit.
+fn refresh_resolution_monitor() {
+    MONITOR_ASPECT.store(MonitorAspect::of(larp_gpu::shown_monitor_size()) as u8, Ordering::Relaxed);
+}
+
+#[test]
+fn resolution_presets_match_the_presentation_monitor_aspect() {
+    let output = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+    let visible = |size| {
+        let aspect = MonitorAspect::of(size);
+        output.choices.iter().filter(|c| aspect.allows(size_of(c.value))).map(|c| c.text).collect::<Vec<_>>()
+    };
+    let standard = ["3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720"];
+    assert_eq!(visible(Some((1920, 1080))), standard);
+    assert_eq!(visible(Some((3840, 2160))), standard);
+    assert_eq!(visible(None), standard);
+    assert_eq!(visible(Some((2560, 1080))), ["3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]);
+    assert_eq!(visible(Some((5120, 1440))), output.choices.iter().map(|c| c.text).collect::<Vec<_>>());
+}
 
 fn dlss_fg_menu_index(pick: Pick, most: usize) -> usize {
     pick.unwrap_or(0).min(most)
@@ -76,6 +132,16 @@ struct Opt {
 }
 
 impl Opt {
+    fn resolution_for(&self, pick: Pick) -> (u32, u32) {
+        if let Some(value) = pick.map(|i| self.def.choices[i].value) {
+            return size_of(value);
+        }
+        match crate::console::current() {
+            crate::console::Console::SeriesX => (3840, 2160),
+            crate::console::Console::SeriesS => (1920, 1080),
+        }
+    }
+
     fn packaged_dlss_fg(&self) -> bool {
         self.def.target == Target::FrameGeneration && larp_gpu::dlssfg::dlss_only()
     }
@@ -102,9 +168,25 @@ impl Opt {
         self.def.target == Target::UpscalerScale && larp_gpu::dlss::dlss_only()
     }
 
-    fn scale_picks(&self) -> impl Iterator<Item = usize> + '_ {
+    fn is_resolution(&self) -> bool {
+        matches!(self.def.target, Target::OutputSize { .. })
+    }
+
+    fn filters_picks(&self) -> bool {
+        self.is_resolution() || self.packaged_dlss_scale()
+    }
+
+    fn visible_picks(&self) -> impl Iterator<Item = usize> + '_ {
+        let aspect = MonitorAspect::current();
         self.def.choices.iter().enumerate()
-            .filter_map(|(i, choice)| supported_choice(self.def, choice).then_some(i))
+            .filter_map(move |(i, choice)| {
+                let allowed = if self.is_resolution() {
+                    aspect.allows(size_of(choice.value))
+                } else {
+                    supported_choice(self.def, choice)
+                };
+                allowed.then_some(i)
+            })
     }
 
     /// Menu slots include the default for upstream settings. The DLSS FG
@@ -112,8 +194,8 @@ impl Opt {
     fn menu_count(&self) -> usize {
         if self.packaged_dlss_fg() {
             self.def.choices.len().min(1 + larp_gpu::dlssfg::dlss_max_generated() as usize)
-        } else if self.packaged_dlss_scale() {
-            self.scale_picks().count() + 1
+        } else if self.filters_picks() {
+            self.visible_picks().count() + 1
         } else if self.dlss_default_index().is_some() {
             self.def.choices.len()
         } else {
@@ -124,8 +206,8 @@ impl Opt {
     fn menu_index(&self) -> usize {
         if self.packaged_dlss_fg() {
             dlss_fg_menu_index(self.wanted, self.menu_count() - 1)
-        } else if self.packaged_dlss_scale() {
-            self.wanted.and_then(|pick| self.scale_picks().position(|i| i == pick)).map_or(0, |i| i + 1)
+        } else if self.filters_picks() {
+            self.wanted.and_then(|pick| self.visible_picks().position(|i| i == pick)).map_or(0, |i| i + 1)
         } else if let Some(default) = self.dlss_default_index() {
             self.wanted.unwrap_or(default)
         } else {
@@ -136,15 +218,25 @@ impl Opt {
     fn menu_pick(&self, index: usize) -> Pick {
         if self.packaged_dlss_fg() || self.dlss_default_index().is_some() {
             Some(index.min(self.menu_count() - 1))
-        } else if self.packaged_dlss_scale() {
-            index.checked_sub(1).and_then(|i| self.scale_picks().nth(i))
+        } else if self.filters_picks() {
+            index.checked_sub(1).and_then(|i| self.visible_picks().nth(i))
         } else {
             index.checked_sub(1)
         }
     }
 
+    fn menu_pick_selected(&self, index: usize) -> bool {
+        if self.is_resolution() {
+            self.menu_pick(index) == self.wanted
+        } else {
+            self.menu_index() == index
+        }
+    }
+
     fn menu_value(&self) -> String {
-        if self.packaged_dlss_fg() && self.menu_count() == 1 {
+        if self.is_resolution() {
+            self.display_text(self.wanted)
+        } else if self.packaged_dlss_fg() && self.menu_count() == 1 {
             larp_core::i18n::text("setting.dlss_frame_generation.unavailable").to_owned()
         } else {
             self.display_text(self.menu_pick(self.menu_index()))
@@ -163,6 +255,12 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            _ if matches!(self.def.target, Target::OutputSize { .. })
+                && LIVE_RESOLUTION.load(Ordering::Acquire)
+                && live_resolution_supported(self.resolution_for(self.wanted)) =>
+            {
+                When::Reset
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -249,6 +347,47 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static LIVE_RESOLUTION: AtomicBool = AtomicBool::new(false);
+static RESOLUTION_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Standard preset sizes supported by the live display and UI reset.
+pub fn live_resolution_supported(size: (u32, u32)) -> bool {
+    matches!(size, (3840, 2160) | (2560, 1440) | (1920, 1080) | (1664, 936) | (1280, 720))
+        || (ultrawide_resolution(size) && !larp_gpu::hud_layout::virtual_hud())
+}
+
+pub fn ultrawide_resolution(size: (u32, u32)) -> bool {
+    matches!(size, (3440, 1440) | (5120, 1440))
+}
+
+pub fn enable_live_resolution() {
+    LIVE_RESOLUTION.store(true, Ordering::Release);
+}
+
+pub fn resolution_pending() -> bool {
+    RESOLUTION_PENDING.load(Ordering::Acquire)
+}
+
+/// Takes a display request at the renderer reset. The normal settings
+/// manager places resolution changes on its restart-only list.
+pub fn take_live_resolution() -> Option<(u32, u32)> {
+    if !resolution_pending() {
+        return None;
+    }
+    let mut guard = state();
+    let s = guard.as_mut()?;
+    let opt = s.opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    RESOLUTION_PENDING.store(false, Ordering::Release);
+    let pick = opt.queued.take()?;
+    let size = opt.resolution_for(pick);
+    opt.running = pick;
+    Some(size)
+}
+
+fn queue_resolution(opt: &mut Opt, pick: Pick, live: bool) {
+    opt.queued = live.then_some(pick);
+    RESOLUTION_PENDING.store(live, Ordering::Release);
+}
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -956,16 +1095,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
-                if (w, h) != (3840, 2160) {
-                    write(block, 0x638, Kind::Bool, 1.0);
+                if (w, h) != (3840, 2160) || LIVE_RESOLUTION.load(Ordering::Relaxed) {
                     let active = if larp_gpu::hud_layout::virtual_hud() {
                         larp_gpu::hud_layout::active_virtual_size()
                     } else {
                         None
                     };
-                    let legacy = legacy_ui_size(active);
-                    write(block, 0x63C, Kind::U32, f64::from(legacy.0));
-                    write(block, 0x640, Kind::U32, f64::from(legacy.1));
+                    set_legacy_ui(block, legacy_ui_size(active));
                 }
             }
             Target::UpscalerScale
@@ -984,6 +1120,15 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::Language => {}
         }
+    }
+}
+
+unsafe fn set_legacy_ui(block: *mut u8, size: (u32, u32)) {
+    // SAFETY: the caller holds the writable settings block.
+    unsafe {
+        write(block, 0x638, Kind::Bool, 1.0);
+        write(block, 0x63C, Kind::U32, f64::from(size.0));
+        write(block, 0x640, Kind::U32, f64::from(size.1));
     }
 }
 
@@ -1006,7 +1151,13 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if matches!(o.def.target, Target::OutputSize { .. }) && LIVE_RESOLUTION.load(Ordering::Relaxed) {
+                    // SAFETY: the caller's writable settings block.
+                    unsafe { set_legacy_ui(block, (3840, 2160)) };
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1102,6 +1253,9 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     for o in &mut s.opts {
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };

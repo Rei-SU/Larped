@@ -11,6 +11,7 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
+mod live_resolution;
 mod inspect;
 mod mips;
 mod mods;

@@ -17,6 +17,8 @@ Press **F10 → Frames → DLSS Frame Generation** on either profile. In the cla
 
 Under **F10 → Upscaling**, choose **DLSS 4.0** (presets J or K, default K) or **DLSS 4.5** (presets L or M, default M). Larped ships the runtime for both and remembers the preset you pick for each model. Switching takes effect in-game. **DLSS quality mode** sets the render resolution for either model. Larped uses the title's original rendering path on systems where DLSS is unavailable.
 
+Under **F10 → Display → Resolution**, the 16:9 and ultrawide presets apply at the next renderer reset on the supported Windows DLSS build. F10 checks the game window's monitor when it opens and adds the ultrawide presets that fit its aspect ratio. Ultrawide with the experimental virtual HUD takes effect on restart.
+
 If you need to set the NVIDIA shader heap, run `Configure.cmd -SetShaderHeapMB 2048` for a card with at least 12 GB VRAM. Use `1024` for an 8–10 GB card. Larp can request administrator approval when applying the profile.
 
 ## Reuse the preloaded runtime cache

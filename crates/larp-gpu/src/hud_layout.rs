@@ -49,7 +49,7 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
 
 pub(crate) fn active() -> bool {
     !virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some()
+        && larp_core::native_output().is_some()
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn viewport(
     minimap: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
     if !active() { return None; }
-    let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
+    let (width, height) = larp_core::native_output()?;
     let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
     let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
     let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };

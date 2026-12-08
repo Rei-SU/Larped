@@ -1,16 +1,31 @@
 //! The output mode and the sizes of the display planes composited into it
 //! are independent. In particular a 1080p scene can carry a 4K UI plane.
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Size = (u32, u32);
-static SELECTED: OnceLock<Size> = OnceLock::new();
+static SELECTED: OutputMode = OutputMode(AtomicU64::new(0));
 static MAX_IMPLICIT: OnceLock<Size> = OnceLock::new();
 
-/// Set at launch only; the title's resolution setting requires a restart.
-pub fn set_present_size(width: u32, height: u32) {
-    if width != 0 && height != 0 {
-        let _ = SELECTED.set((width, height));
+#[derive(Default)]
+struct OutputMode(AtomicU64);
+
+impl OutputMode {
+    fn set(&self, width: u32, height: u32) {
+        if width != 0 && height != 0 {
+            self.0.store(u64::from(width) | (u64::from(height) << 32), Ordering::Release);
+        }
     }
+
+    fn get(&self) -> Option<Size> {
+        let value = self.0.load(Ordering::Acquire);
+        (value != 0).then_some((value as u32, (value >> 32) as u32))
+    }
+}
+
+/// Publish a matching output size at startup or after the title has reset.
+pub fn set_present_size(width: u32, height: u32) {
+    SELECTED.set(width, height);
 }
 
 /// Caps implicit swapchain sizing (used when no explicit resolution was requested)
@@ -22,7 +37,7 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
-    resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
+    resolve(SELECTED.get(), MAX_IMPLICIT.get().copied(), scene, overlays)
 }
 
 fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
@@ -38,6 +53,18 @@ fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_output_can_change_between_presents() {
+        let mode = OutputMode::default();
+        assert_eq!(mode.get(), None);
+        mode.set(1920, 1080);
+        assert_eq!(mode.get(), Some((1920, 1080)));
+        mode.set(3840, 2160);
+        assert_eq!(mode.get(), Some((3840, 2160)));
+        mode.set(0, 2160);
+        assert_eq!(mode.get(), Some((3840, 2160)));
+    }
 
     #[test]
     fn menus_gameplay_and_hud_toggles_do_not_resize_an_explicit_output() {

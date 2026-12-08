@@ -83,9 +83,23 @@ pub fn resetting() {
             .fetch_max(crate::hooks::ui_pool_bytes_for_layout(stage, output), Ordering::AcqRel);
         current.store(desired, Ordering::Release);
         larp_hle::modules::d3d12x::set_active_virtual_size(stage);
-        RECREATE_UI.store(1, Ordering::Release);
+        request_ui_recreate();
         tracing::info!(width = stage.0, height = stage.1, "HUD: applying stage at frame reset");
     }
+}
+
+pub(crate) fn request_ui_recreate() {
+    RECREATE_UI.store(1, Ordering::Release);
+}
+
+/// Install only on the verified retail image before title threads start.
+pub(crate) unsafe fn install_ui_recreate(base: usize) -> Result<()> {
+    let compare = base + 0x0248_d829;
+    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
+    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
+    // SAFETY: the caller identified the retail image and no title threads run.
+    unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
+    Ok(())
 }
 
 /// Preserve the game's comparison unless a HUD resize requested a rebuild.
@@ -196,11 +210,8 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     // The title normally rebuilds these resources only when its legacy UI
     // flag changes. This checked stub can request the same path for a size
     // change, while retaining the original comparison on all other resets.
-    let compare = base + 0x0248_d829;
-    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
-    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
     // SAFETY: the title image is hash-verified and no title thread runs yet.
-    unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
+    unsafe { install_ui_recreate(base) }?;
     // SAFETY: memory remains allocated until process termination.
     let actual = unsafe { (*(memory as *const AtomicU64)).load(Ordering::Relaxed) };
     STAGE_ADDRESS.store(memory, Ordering::Release);
