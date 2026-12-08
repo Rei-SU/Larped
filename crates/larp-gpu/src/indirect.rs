@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -444,7 +444,7 @@ fn validate_layout(
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -452,13 +452,11 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
 /// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
-/// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
-/// they showed before. The scratch buffer, and where in it the records are.
+/// records follow each other in the scratch buffer, each containing up to
+/// [`PART`] groups in x. At a native 3840x2160 render size the title's
+/// indirect-light gather uses eight groups per 16x16 tile, or 259,200
+/// groups. Four records keep every tile within D3D12's dispatch limit.
+/// Returns the scratch buffer and the byte offset of its first record.
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
@@ -916,13 +914,14 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        // 2. Native 4K indirect-light gather: eight groups per 16x16 tile.
+        let native_4k_groups = (3840u32 / 16) * (2160u32 / 16) * 8;
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(0) = native_4k_groups;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
@@ -1056,10 +1055,16 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
-            assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            // Verify that the host executes all four records and no tiles are dropped.
+            let mut groups = 0;
+            for part in 0..super::SPLIT as usize {
+                let (x, y, z) = (*split_dst_p.add(part * 3), *split_dst_p.add(part * 3 + 1), *split_dst_p.add(part * 3 + 2));
+                assert!(x <= super::PART);
+                assert_eq!((y, z), (1, 1));
+                groups += x;
+            }
+            assert_eq!(groups, native_4k_groups);
+            assert_eq!(*split_budget_p.add(0), native_4k_groups * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
