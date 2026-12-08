@@ -987,6 +987,9 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+    if def.target == larp_game::settings::Target::UpscalerScale && larp_gpu::dlss::dlss_only() {
+        return larp_core::i18n::text("setting.dlss_quality.label");
+    }
     if def.target == larp_game::settings::Target::FrameGeneration && larp_gpu::dlssfg::dlss_only() {
         return larp_core::i18n::text("setting.dlss_frame_generation.label");
     }
@@ -995,6 +998,16 @@ pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
 }
 
 pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    if larp_gpu::dlss::dlss_only() {
+        if let Some(key) = match def.key {
+            "upscaler_mode" => Some("setting.dlss_quality.about"),
+            "upscaler_sharpening" => Some("setting.dlss_sharpening.about"),
+            "scaling_mode" => Some("setting.title_scale.about"),
+            _ => None,
+        } {
+            return larp_core::i18n::text(key);
+        }
+    }
     if def.target == larp_game::settings::Target::FrameGeneration && larp_gpu::dlssfg::dlss_only() {
         return larp_core::i18n::text("setting.dlss_frame_generation.about");
     }

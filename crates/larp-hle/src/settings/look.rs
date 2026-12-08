@@ -111,7 +111,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.upscaler", &[
+                "upscaler", "dlss_model", "dlss4_preset", "dlss45_preset",
+                "scaling_mode", "upscaler_mode", "upscaler_sharpening",
+            ]),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -826,7 +829,13 @@ fn view(s: &State) -> View {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
                 if unused(s, opt) {
-                    notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
+                    let key = match (larp_gpu::dlss::dlss_only(), opt.def.key) {
+                        (true, "scaling_mode") => "look.res.title_scale_standby",
+                        (true, _) => "look.res.dlss_unavailable",
+                        (false, "scaling_mode") => "look.res.unused_upscaler",
+                        (false, _) => "look.res.needs_upscaler",
+                    };
+                    notes.push(t(key).to_owned());
                 }
             }
             match (&opt.env, opt.def.env) {
@@ -920,6 +929,9 @@ fn output_size(s: &State) -> (u32, u32) {
 
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
 fn upscaler_on(s: &State) -> bool {
+    if larp_gpu::dlss::dlss_only() {
+        return larp_gpu::dlss::on();
+    }
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }
 
@@ -953,8 +965,8 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
+            let (width, height) = larp_gpu::dlss::size_at_scale(w as i32, h as i32, r as f32);
+            Some((width as u32, height as u32))
         }
         _ => None,
     };

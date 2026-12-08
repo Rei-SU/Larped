@@ -36,6 +36,8 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    DlssModel,
+    DlssPreset { newer: bool },
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -74,6 +76,9 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::DlssModel => Some("DLSS 4.0"),
+            Target::DlssPreset { newer: false } => Some("K"),
+            Target::DlssPreset { newer: true } => Some("M"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -97,6 +102,8 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssModel
+            | Target::DlssPreset { .. }
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -283,6 +290,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
+    },
+    Setting {
+        key: "dlss_model",
+        page: Page::Picture,
+        label: "DLSS model",
+        about: "Choose the DLSS Super Resolution model generation. Changes apply in-game.",
+        target: Target::DlssModel,
+        choices: &[c("DLSS 4.0", 0.0), c("DLSS 4.5", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss4_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "K is the default DLSS 4.0 transformer preset. J can trade less ghosting for more flicker.",
+        target: Target::DlssPreset { newer: false },
+        choices: &[c("J", 10.0), c("K", 11.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss45_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "M is optimized for Performance mode. L is optimized for Ultra Performance mode.",
+        target: Target::DlssPreset { newer: true },
+        choices: &[c("L", 12.0), c("M", 13.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "upscaler_mode",

@@ -13,7 +13,9 @@ Larped is a standalone Windows x64 fork of [Larp](https://github.com/larpcity/la
 | `Play.cmd` | Series X. |
 | `Play-Series-S.cmd` | Series S with lighter settings. |
 
-Press **F10 → Frames → DLSS Frame Generation** on either profile. In the classic layout, the option is under **Picture**. It starts **Off** on a fresh install. Choose a supported multiplier to enable it in-game. Larped saves your choice. The bundled SM86 mode is configured for up to **4×** and lists the multipliers the runtime reports. It requires hardware-accelerated GPU scheduling and an R580-or-newer NVIDIA driver. If your system cannot run DLSS Frame Generation, the F10 setting shows **Unavailable** and you can still play. FSR upscaling remains available in the graphics settings. First-time shader warm-up can hold game input at the menu.
+Press **F10 → Frames → DLSS Frame Generation** on either profile. In the classic layout, the option is under **Picture**. It starts **Off** on a fresh install. Choose a supported multiplier to enable it in-game. Larped saves your choice. The bundled SM86 mode is configured for up to **4×** and lists the multipliers the runtime reports. It requires hardware-accelerated GPU scheduling and an R580-or-newer NVIDIA driver. If your system cannot run DLSS Frame Generation, the F10 setting shows **Unavailable** and you can still play. First-time shader warm-up can hold game input at the menu.
+
+Under **F10 → Upscaling**, choose **DLSS 4.0** (presets J or K, default K) or **DLSS 4.5** (presets L or M, default M). Larped ships the runtime for both and remembers the preset you pick for each model. Switching takes effect in-game. **DLSS quality mode** sets the render resolution for either model. Larped uses the title's original rendering path on systems where DLSS is unavailable.
 
 If you need to set the NVIDIA shader heap, run `Configure.cmd -SetShaderHeapMB 2048` for a card with at least 12 GB VRAM. Use `1024` for an 8–10 GB card. Larp can request administrator approval when applying the profile.
 

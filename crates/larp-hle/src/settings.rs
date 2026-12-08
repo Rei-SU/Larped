@@ -81,7 +81,30 @@ impl Opt {
     }
 
     fn visible(&self) -> bool {
-        self.def.target != Target::FrameGenerator || !larp_gpu::dlssfg::dlss_only()
+        match self.def.target {
+            Target::FrameGenerator => !larp_gpu::dlssfg::dlss_only(),
+            Target::Upscaler => !larp_gpu::dlss::dlss_only(),
+            Target::DlssModel => larp_gpu::dlss::dlss_only(),
+            Target::DlssPreset { newer } => larp_gpu::dlss::dlss_only() && larp_gpu::dlss::newer_model() == newer,
+            _ => true,
+        }
+    }
+
+    fn dlss_default_index(&self) -> Option<usize> {
+        match self.def.target {
+            Target::DlssModel => Some(0),
+            Target::DlssPreset { .. } => Some(1),
+            _ => None,
+        }
+    }
+
+    fn packaged_dlss_scale(&self) -> bool {
+        self.def.target == Target::UpscalerScale && larp_gpu::dlss::dlss_only()
+    }
+
+    fn scale_picks(&self) -> impl Iterator<Item = usize> + '_ {
+        self.def.choices.iter().enumerate()
+            .filter_map(|(i, choice)| supported_choice(self.def, choice).then_some(i))
     }
 
     /// Menu slots include the default for upstream settings. The DLSS FG
@@ -89,6 +112,10 @@ impl Opt {
     fn menu_count(&self) -> usize {
         if self.packaged_dlss_fg() {
             self.def.choices.len().min(1 + larp_gpu::dlssfg::dlss_max_generated() as usize)
+        } else if self.packaged_dlss_scale() {
+            self.scale_picks().count() + 1
+        } else if self.dlss_default_index().is_some() {
+            self.def.choices.len()
         } else {
             self.def.choices.len() + 1
         }
@@ -97,14 +124,20 @@ impl Opt {
     fn menu_index(&self) -> usize {
         if self.packaged_dlss_fg() {
             dlss_fg_menu_index(self.wanted, self.menu_count() - 1)
+        } else if self.packaged_dlss_scale() {
+            self.wanted.and_then(|pick| self.scale_picks().position(|i| i == pick)).map_or(0, |i| i + 1)
+        } else if let Some(default) = self.dlss_default_index() {
+            self.wanted.unwrap_or(default)
         } else {
             self.wanted.map_or(0, |i| i + 1)
         }
     }
 
     fn menu_pick(&self, index: usize) -> Pick {
-        if self.packaged_dlss_fg() {
+        if self.packaged_dlss_fg() || self.dlss_default_index().is_some() {
             Some(index.min(self.menu_count() - 1))
+        } else if self.packaged_dlss_scale() {
+            index.checked_sub(1).and_then(|i| self.scale_picks().nth(i))
         } else {
             index.checked_sub(1)
         }
@@ -143,7 +176,11 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                if larp_gpu::dlss::dlss_only() {
+                    When::Start("DLSS is unavailable or the title's frame reset is not hooked")
+                } else {
+                    When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                }
             }
             w => w,
         }
@@ -263,18 +300,25 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     } else {
         value
     };
-    if let Some(i) = s
+    let i = s
         .choices
         .iter()
         .position(|c| c.text.eq_ignore_ascii_case(lookup))
-    {
-        return Some(Some(i));
+        .or_else(|| {
+            let n = value.parse::<f64>().ok()?;
+            s.choices.iter().position(|c| (c.value - n).abs() < 1e-4)
+        })?;
+    if supported_choice(s, &s.choices[i]) {
+        Some(Some(i))
+    } else {
+        s.choices.iter().position(|c| c.text == "quality").map(Some)
     }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
-        .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+}
+
+fn supported_choice(def: &Setting, choice: &larp_game::settings::Choice) -> bool {
+    def.target != Target::UpscalerScale
+        || !larp_gpu::dlss::dlss_only()
+        || larp_gpu::dlss::supported_scale(choice.value as f32) == choice.value as f32
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -325,7 +369,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::DlssModel | Target::DlssPreset { .. } =>
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -367,6 +412,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
     };
     match value {
+        Some(v) if s.target == Target::UpscalerScale && larp_gpu::dlss::dlss_only()
+            && larp_gpu::dlss::supported_scale(v as f32) != v as f32 =>
+        {
+            Some(("quality".to_owned(), 2.0 / 3.0))
+        }
         Some(v) => Some((text.trim().to_owned(), v)),
         None => {
             tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
@@ -389,6 +439,8 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::DlssModel => larp_gpu::dlss::ask_model(value == Some(1.0)),
+        Target::DlssPreset { newer } => larp_gpu::dlss::ask_model_preset(newer, value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -412,6 +464,9 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::UpscalerScale && text == "native" && larp_gpu::dlss::dlss_only() {
+        return "DLAA".to_owned();
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -444,7 +499,8 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::DlssModel | Target::DlssPreset { .. } =>
+            larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -867,6 +923,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssModel
+            | Target::DlssPreset { .. }
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -913,6 +971,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssModel
+            | Target::DlssPreset { .. }
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale

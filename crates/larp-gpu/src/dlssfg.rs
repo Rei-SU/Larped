@@ -304,7 +304,8 @@ pub fn status() -> String {
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
-        return larp_core::i18n::text("status.fg_needs_upscaler").to_owned();
+        let key = if crate::dlss::dlss_only() { "status.fg_needs_dlss" } else { "status.fg_needs_upscaler" };
+        return larp_core::i18n::text(key).to_owned();
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {

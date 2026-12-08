@@ -139,7 +139,7 @@ pub(super) fn values(setting: &Setting) -> String {
         );
     }
     let mut out = String::from("default");
-    for c in setting.choices {
+    for c in setting.choices.iter().filter(|c| super::supported_choice(setting, c)) {
         out.push_str(", ");
         out.push_str(c.text);
     }
@@ -199,8 +199,18 @@ pub(super) fn default_text() -> String {
         }
         out.push_str(&format!("[{}]\n", section(page)));
         for s in SETTINGS.iter().filter(|s| s.page == page) {
+            if (s.key == "upscaler" && larp_gpu::dlss::dlss_only())
+                || (s.key == "frame_generator" && larp_gpu::dlssfg::dlss_only())
+            {
+                continue;
+            }
             out.push('\n');
-            out.push_str(&format!("; {}. {}\n", s.label, s.about));
+            let (label, about) = if larp_gpu::dlss::dlss_only() {
+                (super::menu::setting_label(s), super::menu::setting_about(s))
+            } else {
+                (s.label, s.about)
+            };
+            out.push_str(&format!("; {label}. {about}\n"));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
             if let Some(var) = s.env {
                 tail.push_str(&format!(" {var} wins over it."));

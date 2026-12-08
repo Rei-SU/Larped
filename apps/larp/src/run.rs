@@ -450,11 +450,15 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
-    for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
-        (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
-        (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
-    ] {
+    for (upscaler, name) in [(dlss::DLSS, "DLSS"), (dlss::FSR, "FSR"), (dlss::DITTO, "DittoSR")] {
+        if dlss::dlss_only() && upscaler != dlss::DLSS {
+            continue;
+        }
+        let prepared = match upscaler {
+            dlss::DLSS => dlss::prepare(),
+            dlss::FSR => larp_hle::fsr::prepare(amd),
+            _ => larp_hle::fsr::prepare(ditto),
+        };
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -467,7 +471,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used(if dlss::dlss_only() { "DLSS is unavailable" } else { "neither DLSS, FSR nor DittoSR is there" });
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not

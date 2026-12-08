@@ -39,7 +39,7 @@ def include_runtime(inputs, archive):
         relative = path.relative_to("Larp/bin")
         if ".." in relative.parts:
             raise ValueError(f"Invalid runtime archive path: {entry.filename}")
-        if (len(relative.parts) == 2 and relative.parts[0] in {"D3D12", "dlss", "fsr"}
+        if (len(relative.parts) == 2 and relative.parts[0] in {"D3D12", "dlss"}
                 and relative.suffix.lower() == ".dll") or relative.as_posix() in RUNTIME_DLLS:
             copy_entry(inputs, archive, entry, f"bin/{relative}")
 
@@ -49,7 +49,6 @@ def main():
     args.add_argument("--runtime", required=True, type=Path, help="Upstream Windows FULL v1.2.3 ZIP")
     args.add_argument("--streamline", required=True, type=Path, help="NVIDIA Streamline x64 2.14.16 ZIP")
     args.add_argument("--sm86", required=True, type=Path, help="SM86 0.4.3-bugfix x64 ZIP")
-    args.add_argument("--fsr-license", required=True, type=Path, help="AMD FidelityFX SDK binary redistribution notice")
     args.add_argument("--output", required=True, type=Path)
     params = args.parse_args()
     for path, digest in [(params.runtime, RUNTIME), (params.streamline, STREAMLINE), (params.sm86, SM86)]:
@@ -60,9 +59,6 @@ def main():
     shaders = sorted(p for p in shader_root.rglob("*") if p.suffix in {".dxil", ".interface", ".views"})
     if not shaders:
         args.error("Build Larped before packaging it.")
-    fsr_notice = params.fsr_license.read_text(encoding="utf-8")
-    if "REDISTRIBUTION:" not in fsr_notice or "Advanced Micro Devices" not in fsr_notice:
-        args.error("The AMD license file does not contain the expected redistribution notice.")
 
     with ZipFile(params.output, "x", compression=ZIP_DEFLATED, compresslevel=3) as archive:
         archive.write(ROOT / "target/release/larp.exe", "bin/larp.exe")
@@ -73,7 +69,6 @@ def main():
                 archive.write(path, path.name)
         for name in ("README.md", "LICENSE", "THIRD-PARTY.md"):
             archive.write(ROOT / name, name)
-        archive.write(params.fsr_license, "licenses/AMD-FidelityFX.txt")
 
         with ZipFile(params.runtime) as inputs:
             include_runtime(inputs, archive)
@@ -99,7 +94,7 @@ def main():
         if len(names) != len(set(names)):
             raise ValueError("The archive contains duplicate file paths.")
         for required in ("bin/D3D12/D3D12Core.dll", "bin/dlss/nvngx_dlss.dll",
-                         "bin/fsr/amd_fidelityfx_loader_dx12.dll", "Configure.cmd", "Play.cmd", "Play-Series-S.cmd"):
+                         "Configure.cmd", "Play.cmd", "Play-Series-S.cmd"):
             if required not in names:
                 raise ValueError(f"The archive is missing {required}")
     print(f"{sha256(params.output)}  {params.output.name}")

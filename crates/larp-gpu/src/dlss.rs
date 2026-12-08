@@ -58,6 +58,9 @@ use crate::object::This;
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
+    if dlss_only() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
 }
@@ -95,10 +98,57 @@ pub const DITTO: u32 = 3;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
+#[test]
+fn dlss_model_preset_stays_in_the_selected_generation() {
+    assert_eq!(model_preset(false, None), 11);
+    assert_eq!(model_preset(false, Some(10)), 10);
+    assert_eq!(model_preset(false, Some(13)), 11);
+    assert_eq!(model_preset(true, None), 13);
+    assert_eq!(model_preset(true, Some(12)), 12);
+    assert_eq!(model_preset(true, Some(11)), 13);
+}
+
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static NEWER_MODEL: AtomicBool = AtomicBool::new(false);
+static MODEL_PRESET: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static ACTIVE_MODE: AtomicU32 = AtomicU32::new(0);
+
+pub fn dlss_only() -> bool {
+    static ONLY: OnceLock<bool> = OnceLock::new();
+    *ONLY.get_or_init(|| larp_core::switch::on("LARP_DLSS_SR_ONLY"))
+}
+
+pub fn newer_model() -> bool {
+    NEWER_MODEL.load(Relaxed)
+}
+
+pub fn ask_model(newer: bool) {
+    NEWER_MODEL.store(newer, Relaxed);
+}
+
+pub fn ask_model_preset(newer: bool, preset: Option<u32>) {
+    MODEL_PRESET[usize::from(newer)].store(model_preset(newer, preset), Relaxed);
+}
+
+fn model_preset(newer: bool, preset: Option<u32>) -> u32 {
+    match (newer, preset) {
+        (false, Some(p @ (10 | 11))) | (true, Some(p @ (12 | 13))) => p,
+        (false, _) => 11,
+        (true, _) => PRESET_M,
+    }
+}
+
+fn requested_preset(default: u32) -> u32 {
+    if dlss_only() {
+        let newer = newer_model();
+        model_preset(newer, Some(MODEL_PRESET[usize::from(newer)].load(Relaxed)))
+    } else {
+        default
+    }
+}
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -154,6 +204,9 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
+    if dlss_only() {
+        return if ready(DLSS) { DLSS } else { OWN };
+    }
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
@@ -185,7 +238,14 @@ pub fn missing(upscaler: u32, why: &str) {
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let scale = scale as f32;
+    let scale = if dlss_only() { supported_scale(scale) } else { scale };
+    ASKED_SCALE.store(scale.to_bits(), Relaxed);
+}
+
+/// Ultra Quality is rejected by the bundled DLSS runtime. Keep old settings usable.
+pub fn supported_scale(scale: f32) -> f32 {
+    if scale == 0.77 { 2.0 / 3.0 } else { scale }
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -218,7 +278,7 @@ pub fn status() -> String {
         return larp_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
+    let asked = if dlss_only() { DLSS } else { ASKED_UPSCALER.load(Relaxed) };
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
@@ -232,6 +292,14 @@ pub fn status() -> String {
             said.push(larp_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
+            DLSS if dlss_only() => {
+                let active = ACTIVE_MODE.load(Relaxed);
+                if active != 0 {
+                    let quality = quality_name((active & 0xff) as i32);
+                    let preset = preset_name(active >> 8);
+                    said.push(larp_core::i18n::format("status.dlss_mode_active", &[&quality, &preset]));
+                }
+            }
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
@@ -285,7 +353,7 @@ pub(crate) fn upscaler() -> u32 {
 
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     upscaler() != OWN
 }
 
@@ -314,7 +382,11 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    size_at_scale(width, height, f32::from_bits(taken() as u32))
+}
+
+pub fn size_at_scale(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    let scale = f64::from(scale);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1030,7 +1102,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset_name(requested_preset(preset)),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1062,6 +1134,7 @@ struct Feature {
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
+    mode: DlssMode,
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
@@ -1115,13 +1188,14 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
+    quality: Option<i32>,
     feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
+    /// and output size, auto exposure and preset): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, DlssMode)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1233,7 +1307,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
-    let upscaler = match upscaler_of(taken()) {
+    let settings = taken();
+    let packaged = dlss_only();
+    let upscaler = match upscaler_of(settings) {
+        OWN if packaged => DLSS,
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
@@ -1249,6 +1326,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        quality: packaged.then(|| perf_quality(f32::from_bits(settings as u32))),
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
@@ -1408,6 +1486,40 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+fn quality_name(quality: i32) -> &'static str {
+    match quality {
+        0 => larp_core::i18n::text("menu.choice.performance"),
+        1 => larp_core::i18n::text("menu.choice.balanced"),
+        2 => larp_core::i18n::text("menu.choice.quality"),
+        3 => larp_core::i18n::text("menu.choice.ultra_performance"),
+        4 => larp_core::i18n::text("menu.choice.ultra_quality"),
+        _ => "DLAA",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DlssMode {
+    quality: i32,
+    preset: u32,
+}
+
+#[test]
+fn packaged_quality_migrates_ultra_quality_and_preserves_dlaa() {
+    assert_eq!(supported_scale(0.77), 2.0 / 3.0);
+    for scale in [1.0, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+        assert_eq!(supported_scale(scale), scale);
+    }
+}
+
+#[test]
+fn selected_dlss_mode_uses_ngx_quality_values() {
+    for (scale, quality) in [(1.0, 5), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)] {
+        assert_eq!(perf_quality(supported_scale(scale)), quality);
+    }
+    assert_eq!(size_at_scale(1920, 1080, 1.0), (1920, 1072));
+    assert_eq!(size_at_scale(1920, 1080, supported_scale(0.77)), (1280, 720));
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -1417,6 +1529,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    mode: DlssMode,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1427,7 +1540,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let DlssMode { quality, preset } = mode;
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1454,15 +1567,20 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
+    let hints = [
         c"DLSS.Hint.Render.Preset.Performance",
+        c"DLSS.Hint.Render.Preset.Balanced",
+        c"DLSS.Hint.Render.Preset.Quality",
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, ngx.preset);
+        c"DLSS.Hint.Render.Preset.DLAA",
+    ];
+    if dlss_only() {
+        map.set_u32(hints[quality as usize], preset);
+    } else {
+        for hint in hints {
+            map.set_u32(hint, preset);
+        }
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1487,7 +1605,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1495,6 +1613,7 @@ fn make_feature(
         handle: handle as usize,
         params: params as usize,
         history: History::default(),
+        mode,
         render,
         output,
         auto_exposure,
@@ -1657,6 +1776,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let packaged = dlss_only();
+        let mode = DlssMode {
+            quality: ctx.quality.unwrap_or_else(|| {
+                perf_quality(wanted_render[0] as f32 / upscale[0].max(1) as f32)
+            }),
+            preset: requested_preset(ngx.preset),
+        };
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -1670,24 +1796,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
+                    && (!packaged || f.mode.quality == mode.quality)
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, mode);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
+            if fits && slot.as_ref().is_some_and(|f| f.mode.preset == mode.preset) {
+                *refused = None;
                 (slot.clone(), None)
             } else if *refused == Some(asked) {
-                (None, slot.take())
+                if fits { (slot.clone(), None) } else { (None, slot.take()) }
             } else {
                 made_here = true;
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, mode)
                 };
                 *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                if made.is_none() && fits {
+                    (slot.clone(), None)
+                } else {
+                    let feature = made.map(Arc::new);
+                    let old = std::mem::replace(&mut *slot, feature.clone());
+                    (feature, old)
+                }
             }
         };
         // The context's share of a feature replaced goes outside the lock.
@@ -1740,6 +1872,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
+        if succeeded(result) && packaged {
+            ACTIVE_MODE.store((feature.mode.preset << 8) | feature.mode.quality as u32, Relaxed);
+        }
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {

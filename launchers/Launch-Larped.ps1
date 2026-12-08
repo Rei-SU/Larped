@@ -53,8 +53,7 @@ try {
     }
     if (!$game) { throw 'Run Configure.cmd and select the folder containing game_scarlett_master.exe.' }
 
-    foreach ($path in @($exe, "$bin/D3D12/D3D12Core.dll", "$bin/dlss/nvngx_dlss.dll",
-            "$bin/fsr/amd_fidelityfx_loader_dx12.dll", $shaders)) {
+    foreach ($path in @($exe, "$bin/D3D12/D3D12Core.dll", "$bin/dlss/nvngx_dlss.dll", $shaders)) {
         if (!(Test-Path -LiteralPath $path)) { throw "Missing $path. Extract the complete Windows FULL ZIP." }
     }
 
@@ -77,7 +76,7 @@ try {
     $env:LARP_DATA_DIR = Join-Path $root 'data'
     $env:LARP_SHADER_REPLACE = $shaders
     $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
-    $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+    $env:LARP_DLSS_SR_ONLY = '1'
     Remove-Item Env:LARP_INPUT_SCRIPT -ErrorAction SilentlyContinue
 
     # Prepare DLSS FG at startup. F10 controls whether it is used.
