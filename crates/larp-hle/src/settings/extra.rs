@@ -195,6 +195,9 @@ pub(super) const STARTS: &[Start] = &[
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
+    if matches!(key, "fg_backend" | "mfg_unlocker") && larp_gpu::dlssfg::dlss_only() {
+        return None;
+    }
     STARTS.iter().position(|s| s.key == key)
 }
 

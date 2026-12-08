@@ -42,6 +42,20 @@ pub(crate) use menu::{SWALLOW_MAX, Swallow};
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
 
+fn dlss_fg_menu_index(pick: Pick, most: usize) -> usize {
+    pick.unwrap_or(0).min(most)
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_fg_menu_selects_off_or_a_supported_multiplier() {
+    assert_eq!(dlss_fg_menu_index(None, 1), 0);
+    assert_eq!(dlss_fg_menu_index(Some(0), 1), 0);
+    assert_eq!(dlss_fg_menu_index(Some(4), 0), 0);
+    assert_eq!(dlss_fg_menu_index(Some(4), 1), 1);
+    assert_eq!(dlss_fg_menu_index(Some(3), 3), 3);
+}
+
 struct Opt {
     def: &'static Setting,
     /// The file's value.
@@ -62,6 +76,48 @@ struct Opt {
 }
 
 impl Opt {
+    fn packaged_dlss_fg(&self) -> bool {
+        self.def.target == Target::FrameGeneration && larp_gpu::dlssfg::dlss_only()
+    }
+
+    fn visible(&self) -> bool {
+        self.def.target != Target::FrameGenerator || !larp_gpu::dlssfg::dlss_only()
+    }
+
+    /// Menu slots include the default for upstream settings. The DLSS FG
+    /// row starts with explicit Off, followed by the supported multipliers.
+    fn menu_count(&self) -> usize {
+        if self.packaged_dlss_fg() {
+            self.def.choices.len().min(1 + larp_gpu::dlssfg::dlss_max_generated() as usize)
+        } else {
+            self.def.choices.len() + 1
+        }
+    }
+
+    fn menu_index(&self) -> usize {
+        if self.packaged_dlss_fg() {
+            dlss_fg_menu_index(self.wanted, self.menu_count() - 1)
+        } else {
+            self.wanted.map_or(0, |i| i + 1)
+        }
+    }
+
+    fn menu_pick(&self, index: usize) -> Pick {
+        if self.packaged_dlss_fg() {
+            Some(index.min(self.menu_count() - 1))
+        } else {
+            index.checked_sub(1)
+        }
+    }
+
+    fn menu_value(&self) -> String {
+        if self.packaged_dlss_fg() && self.menu_count() == 1 {
+            larp_core::i18n::text("setting.dlss_frame_generation.unavailable").to_owned()
+        } else {
+            self.display_text(self.menu_pick(self.menu_index()))
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -555,7 +611,11 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: if def.target == Target::FrameGeneration && larp_gpu::dlssfg::dlss_only() {
+                None
+            } else {
+                env(def)
+            },
         })
         .collect();
     for line in file.strays() {

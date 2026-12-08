@@ -190,6 +190,13 @@ pub(crate) fn live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
 }
 
+/// Streamline's current limit, including any step down after a rejected count.
+pub(crate) fn max_generated() -> Option<u32> {
+    live().then(|| {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(1, |s| s.most.max(1))
+    })
+}
+
 /// The device was handed to Streamline for frame generation (its swap chain
 /// is made through it when the presenter is made).
 pub(crate) fn ready() -> bool {
@@ -744,6 +751,8 @@ struct State {
     generated: u32,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
+    /// Whether we tried to read the limit while FG was off in the packaged build.
+    probed_while_off: bool,
     /// The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
@@ -773,6 +782,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    if wanted == 0 && crate::dlssfg::dlss_only() {
+        switch(functions, state, false, wanted, size);
+        return;
+    }
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -849,7 +862,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    if on && state.native_most == 0 {
+    let dlss_only = crate::dlssfg::dlss_only();
+    if (on && (state.native_most == 0 || state.probed_while_off))
+        || (dlss_only && state.native_most == 0 && !state.probed_while_off)
+    {
+        state.probed_while_off = !on;
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
@@ -859,10 +876,17 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
-        state.native_most = native_most;
-        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        // Refresh the startup limit once FG has valid frame inputs.
+        if on || (code == 0 && s.num_frames_to_generate_max != 0) {
+            let native_most = if code != 0 {
+                1
+            } else {
+                s.num_frames_to_generate_max.clamp(1, 5)
+            };
+            state.native_most = native_most;
+            state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
+            tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        }
     } else if on && state.native_most != 0 && !state.stepped_down {
         let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
         if refreshed != state.most {

@@ -3,8 +3,7 @@ param(
     [string]$GameDir,
     [ValidateSet('series-x', 'series-s')][string]$Profile = 'series-x',
     [ValidateSet(1024, 2048)][int]$SetShaderHeapMB,
-    [Alias('SetupOnly')][switch]$Configure,
-    [switch]$FrameGeneration
+    [Alias('SetupOnly')][switch]$Configure
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,7 +67,7 @@ try {
     }
     if ($Configure) {
         Write-Host "Game folder saved: $game"
-        Write-Host 'Run Play.cmd or Play-DLSS-FG.cmd.'
+        Write-Host 'Run Play.cmd for Series X or Play-Series-S.cmd for Series S.'
         exit 0
     }
 
@@ -81,27 +80,16 @@ try {
     $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
     Remove-Item Env:LARP_INPUT_SCRIPT -ErrorAction SilentlyContinue
 
-    if ($FrameGeneration) {
-        $env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline'
-        $env:LARP_DLSSG_SM86_DIR = Join-Path $bin 'sm86'
-        if (!(Test-Path -LiteralPath "$env:LARP_STREAMLINE_DIR/sl.interposer.dll") -or
-            !(Test-Path -LiteralPath "$env:LARP_DLSSG_SM86_DIR/version.dll")) {
-            throw 'Frame generation files are missing. Extract the complete Windows FULL ZIP.'
-        }
-        $env:LARP_UPSCALER = 'dlss'
-        $env:LARP_FG_BACKEND = 'streamline'
-        $env:LARP_FRAME_GENERATOR = 'dlss'
-        $env:LARP_FRAME_GENERATION = '2x'
-        $env:LARP_MFG_UNLOCKER = '0'
-        $env:LARP_NO_MODS = '1'
-        Remove-Item Env:LARP_MFG_UNLOCKER_DLL -ErrorAction SilentlyContinue
-    } else {
-        Remove-Item Env:LARP_DLSSG_SM86_DIR -ErrorAction SilentlyContinue
-    }
+    # Prepare DLSS FG at startup. F10 controls whether it is used.
+    $env:LARP_DLSS_FG_ONLY = '1'
+    $env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline'
+    $env:LARP_DLSSG_SM86_DIR = Join-Path $bin 'sm86'
+    $env:LARP_FG_BACKEND = 'streamline'
+    $env:LARP_MFG_UNLOCKER = '0'
+    Remove-Item Env:LARP_MFG_UNLOCKER_DLL -ErrorAction SilentlyContinue
 
     Set-Location -LiteralPath $root
-    $tag = if ($FrameGeneration) { "$Profile, DLSS Frame Generation 2x" } else { $Profile }
-    Write-Host "Starting Larped ($tag)..."
+    Write-Host "Starting Larped ($Profile)..."
     & $exe run (Join-Path $game 'game_scarlett_master.exe') --execute --console $Profile -- -skipToIIS
     exit $LASTEXITCODE
 } catch {

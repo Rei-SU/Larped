@@ -192,7 +192,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*console" {
                                 return Some(Item::Console);
                             }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture && s.opts[o].visible())?;
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -203,7 +203,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         .collect();
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && s.opts[o].visible())
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
@@ -236,7 +236,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].menu_count(), s.opts[o].menu_index())),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -255,8 +255,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
+            if s.opts[o].menu_index() != to {
+                menu::change(s, o, s.opts[o].menu_pick(to));
             }
         }
         Item::Style => {
@@ -442,10 +442,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
+                    let count = s.opts[o].menu_count();
+                    let now = s.opts[o].menu_index().min(count - 1);
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    menu::change(s, o, s.opts[o].menu_pick(next));
                 }
             },
             None => {}
@@ -678,8 +678,11 @@ fn view(s: &State) -> View {
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                            let values: Vec<String> = (0..opt.menu_count())
+                                .map(|i| {
+                                    let pick = opt.menu_pick(i);
+                                    with_size(s, opt, pick, opt.display_text(pick))
+                                })
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
@@ -688,8 +691,7 @@ fn view(s: &State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let value = with_size(s, opt, opt.wanted, opt.menu_value());
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -814,8 +816,11 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let options = (0..opt.menu_count()).map(|i| {
+                let pick = opt.menu_pick(i);
+                let text = if pick.is_none() { default_text.clone() } else { opt.display_text(pick) };
+                (with_size(s, opt, pick, text), opt.menu_index() == i)
+            }).collect();
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);

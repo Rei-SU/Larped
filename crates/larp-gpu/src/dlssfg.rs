@@ -209,6 +209,17 @@ fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
 }
 
+/// The packaged Larped launchers offer only NVIDIA DLSS Frame Generation.
+pub fn dlss_only() -> bool {
+    static ONLY: OnceLock<bool> = OnceLock::new();
+    *ONLY.get_or_init(|| larp_core::switch::on("LARP_DLSS_FG_ONLY"))
+}
+
+/// The number of generated frames selectable on the active backend.
+pub fn dlss_max_generated() -> u32 {
+    crate::slfg::max_generated().unwrap_or_else(|| offered_by(Generator::Dlss).unwrap_or(0))
+}
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
@@ -225,6 +236,9 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
+    if dlss_only() {
+        return Generator::Dlss;
+    }
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
@@ -243,7 +257,7 @@ fn chosen() -> Generator {
 pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
-        if ASKED_GENERATOR.load(Relaxed) == 0 {
+        if !dlss_only() && ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
             format!("DLSS: {why}; FSR: {fsr}")
         } else {
@@ -280,7 +294,7 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
-    if let Some(said) = crate::slfg::status() {
+    if (!dlss_only() || crate::slfg::live()) && let Some(said) = crate::slfg::status() {
         return said;
     }
     let (generator, most) = match offered() {
@@ -388,6 +402,9 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
     for generator in Generator::ALL {
+        if dlss_only() && generator != Generator::Dlss {
+            continue;
+        }
         let _ = OFFERED[generator.index()].get_or_init(|| match generator {
             Generator::Dlss => available_dlss(),
             Generator::Fsr => available_fsr(),
@@ -1778,10 +1795,10 @@ fn give_up(
 ) {
     let why = why.to_string();
     if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
-        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        let named = dlss_only() || ASKED_GENERATOR.load(Relaxed) != 0;
         tracing::error!(
             "{}",
-            give_up_line(generator, &why, named, to_try().as_deref())
+            give_up_line(generator, &why, named, to_try().filter(|_| !dlss_only()).as_deref())
         );
     }
 }

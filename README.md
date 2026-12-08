@@ -10,12 +10,10 @@ Larped is a standalone Windows x64 fork of [Larp](https://github.com/larpcity/la
 
 | Launcher | What it opens |
 | --- | --- |
-| `Play.cmd` | Series X with the standard Larp renderer and settings. |
-| `Play-Series-S.cmd` | Series S with the standard renderer and lighter settings. |
-| `Play-DLSS-FG.cmd` | Series X with DLSS upscaling and 2× Frame Generation. |
-| `Play-DLSS-FG-Series-S.cmd` | Series S with DLSS upscaling and 2× Frame Generation. |
+| `Play.cmd` | Series X. |
+| `Play-Series-S.cmd` | Series S with lighter settings. |
 
-The SM86 launchers target RTX 30-series cards and use NVIDIA DLSS Frame Generation at 2×. They require hardware-accelerated GPU scheduling and an R580-or-newer NVIDIA driver. Press `F10` to adjust DLSS upscaling quality. First-time shader warm-up can hold game input at the menu.
+Press **F10 → Frames → DLSS Frame Generation** on either profile. In the classic layout, the option is under **Picture**. It starts **Off** on a fresh install. Choose a supported multiplier to enable it in-game. Larped saves your choice. The bundled SM86 mode is configured for up to **4×** and lists the multipliers the runtime reports. It requires hardware-accelerated GPU scheduling and an R580-or-newer NVIDIA driver. If your system cannot run DLSS Frame Generation, the F10 setting shows **Unavailable** and you can still play. FSR upscaling remains available in the graphics settings. First-time shader warm-up can hold game input at the menu.
 
 If you need to set the NVIDIA shader heap, run `Configure.cmd -SetShaderHeapMB 2048` for a card with at least 12 GB VRAM. Use `1024` for an 8–10 GB card. Larp can request administrator approval when applying the profile.
 

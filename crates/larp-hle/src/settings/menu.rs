@@ -262,7 +262,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && s.opts[i].visible())
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -281,15 +281,6 @@ const IMPORT_ROW: usize = usize::MAX - 2;
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
     o >= IMPORT_ROW
-}
-
-/// Where `pick` stands in an option's picks: the default first.
-pub(super) fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
-}
-
-pub(super) fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
@@ -593,14 +584,15 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
-        let n = s.opts[o].def.choices.len() + 1;
+        let n = s.opts[o].menu_count();
+        let e = e.min(n - 1);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            change(s, o, s.opts[o].menu_pick(e));
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -619,7 +611,7 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => s.menu.edit = Some(s.opts[o].menu_index()),
         }
     } else if act & BACK != 0 {
         close(s);
@@ -995,11 +987,17 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+    if def.target == larp_game::settings::Target::FrameGeneration && larp_gpu::dlssfg::dlss_only() {
+        return larp_core::i18n::text("setting.dlss_frame_generation.label");
+    }
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
 pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    if def.target == larp_game::settings::Target::FrameGeneration && larp_gpu::dlssfg::dlss_only() {
+        return larp_core::i18n::text("setting.dlss_frame_generation.about");
+    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
@@ -1305,14 +1303,14 @@ fn show_classic(s: &State) {
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
+                    format!("< {} >", opt.display_text(opt.menu_pick(e))),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
+                spans.push(span(VALUE_AT, opt.menu_value(), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }

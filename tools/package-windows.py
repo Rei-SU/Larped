@@ -99,7 +99,7 @@ def main():
         if len(names) != len(set(names)):
             raise ValueError("The archive contains duplicate file paths.")
         for required in ("bin/D3D12/D3D12Core.dll", "bin/dlss/nvngx_dlss.dll",
-                         "bin/fsr/amd_fidelityfx_loader_dx12.dll", "Configure.cmd", "Play-DLSS-FG.cmd"):
+                         "bin/fsr/amd_fidelityfx_loader_dx12.dll", "Configure.cmd", "Play.cmd", "Play-Series-S.cmd"):
             if required not in names:
                 raise ValueError(f"The archive is missing {required}")
     print(f"{sha256(params.output)}  {params.output.name}")
