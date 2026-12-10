@@ -449,10 +449,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
-    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
-        output_size_alias(value)
-    } else {
-        value
+    let lookup = match s.target {
+        Target::OutputSize { .. } => output_size_alias(value),
+        // Keep the existing INI values so older builds can still read them.
+        Target::TextureDetail if value.eq_ignore_ascii_case("medium") => "1 level down",
+        Target::TextureDetail if value.eq_ignore_ascii_case("low") => "2 levels down",
+        _ => value,
     };
     let i = s
         .choices
@@ -541,12 +543,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let key = output_size_alias(&text);
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
         }
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
-        // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
@@ -627,8 +627,8 @@ fn display_choice(target: Target, text: &str) -> String {
     let key = match text {
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
-        "low" => Some("menu.choice.low"),
-        "medium" => Some("menu.choice.medium"),
+        "low" | "2 levels down" => Some("menu.choice.low"),
+        "medium" | "1 level down" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
         "native" => Some("menu.choice.native"),
@@ -639,8 +639,6 @@ fn display_choice(target: Target, text: &str) -> String {
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
         "full" => Some("menu.choice.full"),
-        "1 level down" => Some("menu.choice.1_level_down"),
-        "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
         _ => None,
     };
@@ -1499,6 +1497,23 @@ mod tests {
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+
+    #[test]
+    fn texture_quality_levels_keep_existing_mip_preferences() {
+        let texture = SETTINGS.iter().find(|s| s.key == "texture_detail").unwrap();
+        assert_eq!(texture.target, Target::TextureDetail);
+        let drop = |raw| parse(texture, raw).flatten().map(|idx| texture.choices[idx].value);
+        assert_eq!(drop("full"), Some(0.0));
+        assert_eq!(drop("medium"), Some(1.0));
+        assert_eq!(drop("low"), Some(2.0));
+        assert_eq!(drop("1 level down"), Some(1.0));
+        assert_eq!(drop("2 levels down"), Some(2.0));
+        assert_eq!(drop("0"), Some(0.0));
+        assert_eq!(drop("1"), Some(1.0));
+        assert_eq!(drop("2"), Some(2.0));
+        assert_eq!(parse(texture, "default"), Some(None));
+        assert!(SETTINGS.iter().all(|s| s.key != "texture_quality"));
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

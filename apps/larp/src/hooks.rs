@@ -2945,7 +2945,23 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{map_upscaler_mode, stream_band};
+
+    #[test]
+    fn texture_quality_changes_requested_mips_for_the_same_texture() {
+        use larp_hle::cardmem::{ask_texture_drop, texture_drop};
+
+        let previous = texture_drop();
+        let thresholds = [4.0, 16.0, 64.0];
+        let samples = [1.0, 8.0, 32.0, 128.0];
+        let bands = [0, 1, 2].map(|drop| {
+            ask_texture_drop(drop);
+            samples.map(|d2| stream_band(d2, thresholds.as_ptr(), 3, 1.0))
+        });
+        ask_texture_drop(previous);
+
+        assert_eq!(bands, [[3, 2, 1, 0], [2, 1, 0, 0], [1, 0, 0, 0]]);
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
