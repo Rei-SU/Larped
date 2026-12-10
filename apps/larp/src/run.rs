@@ -240,7 +240,8 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    if !crate::live_resolution::install(&hash, image.base(), series_s, resolution)? {
+    let live_resolution = crate::live_resolution::install(&hash, image.base(), series_s, resolution)?;
+    if !live_resolution {
         if let Some(size) = ultrawide {
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe {
@@ -251,7 +252,12 @@ pub fn run(
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, size);
         }
     }
+    if live_resolution || ultrawide.is_some() {
+        // SAFETY: the mapped title has not started any threads.
+        unsafe { crate::live_resolution::install_camera_aspect(&hash, image.base())? };
+    }
     if let Some(output) = ultrawide {
+        crate::live_resolution::set_camera_aspect(output);
         println!("resolution     native SDR display mode {}x{}", output.0, output.1);
         if virtual_stage.is_some()
             && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
