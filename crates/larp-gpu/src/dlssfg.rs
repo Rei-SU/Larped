@@ -2249,7 +2249,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_deref(),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2264,7 +2264,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_deref().filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2290,7 +2290,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_deref(),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {

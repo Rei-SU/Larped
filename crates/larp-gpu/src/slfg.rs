@@ -863,10 +863,109 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    recomposing_ui: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
-    /// Render, motion-vector and output sizes of the last usable present.
-    previous_sizes: Option<[[u32; 2]; 3]>,
+    previous_layout: Option<FrameLayout>,
+    previous_window: Option<WindowFrame>,
+    /// A subrect can remain tagged until explicitly replaced.
+    subrect_tagged: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameLayout {
+    sizes: [[u32; 2]; 3],
+    content: abi::Extent,
+    hudless: bool,
+    ui: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowFrame {
+    pub hwnd: usize,
+    pub client: Option<[u32; 2]>,
+    pub epoch: u64,
+}
+
+impl WindowFrame {
+    fn stable(self, previous: Option<Self>, epoch: u64) -> bool {
+        self.client.is_some() && self.epoch == epoch && previous.is_none_or(|old| old == self)
+    }
+}
+
+pub(crate) struct PresentFrame<'a> {
+    pub size: [u32; 2],
+    pub content: Option<D3D12_VIEWPORT>,
+    pub window: WindowFrame,
+    pub scene_drawn: bool,
+    pub hudless: Option<&'a ID3D12Resource>,
+    pub ui: Option<&'a ID3D12Resource>,
+}
+
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static WINDOW_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_menu_open(open: bool) {
+    if MENU_OPEN.swap(open, AcqRel) != open {
+        window_changed();
+    }
+}
+
+pub(crate) fn menu_open() -> bool {
+    MENU_OPEN.load(Acquire)
+}
+
+pub(crate) fn window_changed() {
+    WINDOW_EPOCH.fetch_add(1, AcqRel);
+}
+
+pub(crate) fn window_epoch() -> u64 {
+    WINDOW_EPOCH.load(Acquire)
+}
+
+fn content_extent(viewport: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    viewport.map_or_else(|| abi::Extent::sized(size), |vp| abi::Extent {
+        top: vp.TopLeftY as u32,
+        left: vp.TopLeftX as u32,
+        width: vp.Width as u32,
+        height: vp.Height as u32,
+    })
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::*;
+
+    #[test]
+    fn resize_can_suspend_generation_without_changing_backbuffer_size() {
+        let first = WindowFrame { hwnd: 1, client: Some([1920, 1080]), epoch: 5 };
+        let wider = WindowFrame { client: Some([2100, 1080]), ..first };
+        assert!(first.stable(None, 5));
+        assert!(!first.stable(Some(first), 6));
+        assert!(!wider.stable(Some(first), 5));
+        assert!(wider.stable(Some(wider), 5));
+        assert!(!WindowFrame { client: None, ..first }.stable(None, 5));
+    }
+
+    #[test]
+    fn offset_and_hud_changes_restart_history_at_the_same_render_sizes() {
+        let full = content_extent(None, [1920, 1080]);
+        let bars = content_extent(Some(D3D12_VIEWPORT {
+            TopLeftX: 246.0,
+            Width: 1428.0,
+            Height: 1080.0,
+            ..Default::default()
+        }), [1920, 1080]);
+        assert_eq!(bars, abi::Extent { top: 0, left: 246, width: 1428, height: 1080 });
+        let layout = FrameLayout {
+            sizes: [[1280, 720], [1280, 720], [1920, 1080]],
+            content: full,
+            hudless: true,
+            ui: false,
+        };
+        assert_ne!(layout, FrameLayout { content: bars, ..layout });
+        assert_ne!(layout, FrameLayout { ui: true, ..layout });
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -881,19 +980,24 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, picture: PresentFrame<'_>) {
     if !live() {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
+    let size = picture.size;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.previous_sizes.take();
-    if wanted == 0 && crate::dlssfg::dlss_only() {
-        switch(functions, state, false, wanted, size);
+    let prior_window = state.previous_window.replace(picture.window);
+    let window_ready = picture.scene_drawn
+        && picture.window.stable(prior_window, window_epoch())
+        && !crate::host::fg_window_busy(picture.window.hwnd);
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && window_ready && !menu_open());
+    let previous_layout = state.previous_layout.take();
+    if wanted == 0 && crate::dlssfg::dlss_only() && !state.on {
+        switch(functions, state, false, wanted, size, false);
         return;
     }
     if frame == 0 {
@@ -901,18 +1005,24 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, false);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+    let extent = content_extent(picture.content, size);
+    let layout = inputs.as_ref().map(|f| FrameLayout {
+        sizes: [f.render, f.vectors_size, size],
+        content: extent,
+        hudless: picture.hudless.is_some(),
+        ui: picture.ui.is_some(),
+    });
+    let tagged = inputs.as_ref().zip(layout).is_some_and(|(f, layout)| {
+        let constants = f.constants(previous_layout != Some(layout));
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -921,16 +1031,33 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let mut hudless = picture.hudless.map(|color| abi::Resource::texture(color.as_raw(), INPUT_STATE));
+        let mut ui = picture.ui.map(|color| abi::Resource::texture(color.as_raw(), INPUT_STATE));
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(hudless.as_mut().map_or(std::ptr::null_mut(), |r| r), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, extent),
+            abi::ResourceTag::new(ui.as_mut().map_or(std::ptr::null_mut(), |r| r), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, extent),
+            // The proxy already owns the current backbuffer. The tag supplies only its bounds.
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, extent),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let count = if picture.content.is_some() || state.subrect_tagged { 5 } else { 4 };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
+        }
+        state.subrect_tagged = picture.content.is_some();
+        if previous_layout != Some(layout) {
+            tracing::debug!(?layout, "Streamline: frame generation inputs changed; history restarted");
+        }
+        if picture.content.is_some() {
+            once!(info, ?extent, back_buffer = ?size, "Streamline: frame generation is restricted to the scene rectangle");
+        }
+        if layout.hudless {
+            once!(info, ui = layout.ui, "Streamline: frame generation received color without the HUD");
         }
         once!(
             info,
@@ -950,10 +1077,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        if unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) } == 0 {
+            state.subrect_tagged = false;
+        }
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
@@ -962,16 +1091,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, wanted, size, picture.hudless.is_some() && picture.ui.is_some());
     if tagged && state.on {
-        state.previous_sizes = sizes;
+        state.previous_layout = layout;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2], recompose_ui: bool) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    let recompose_ui = on && recompose_ui;
     let dlss_only = crate::dlssfg::dlss_only();
     if (on && (state.native_most == 0 || state.probed_while_off))
         || (dlss_only && state.native_most == 0 && !state.probed_while_off)
@@ -1004,7 +1134,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    if on == state.on && generated == state.generated && recompose_ui == state.recomposing_ui {
         return;
     }
     if on {
@@ -1017,6 +1147,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        options.enable_user_interface_recomposition = abi::boolean(enable && recompose_ui);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
@@ -1030,6 +1161,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        state.recomposing_ui = recompose_ui;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1065,6 +1197,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.recomposing_ui = recompose_ui;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1129,7 +1262,9 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
-        s.previous_sizes = None;
+        s.previous_layout = None;
+        s.previous_window = None;
+        s.recomposing_ui = false;
         FG_PER.store(1, Relaxed);
     }
 }

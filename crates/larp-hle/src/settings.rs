@@ -414,6 +414,7 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    larp_gpu::slfg::set_menu_open(open);
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -14650,8 +14650,43 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    fg_scene: Option<FgColor>,
+    fg_ui: Option<FgColor>,
     hwnd: HWND,
     meter: Meter,
+}
+
+/// Private render targets written on the same graphics queue as the
+/// Streamline swap chain. The presenting queue orders reuse and its reads.
+struct FgColor {
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    texture: ID3D12Resource,
+}
+
+impl FgColor {
+    const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    fn target(slot: &mut Option<Self>, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if let Some(target) = slot.as_ref().filter(|target| target.size == size && target.format == format) {
+            return Some(target.texture.clone());
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: size[0].into(),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let texture = crate::dlssfg::texture(&desc, Self::REST)?;
+        *slot = Some(Self { size, format, texture: texture.clone() });
+        Some(texture)
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17226,11 +17261,6 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -17311,11 +17341,26 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
+        let size = [width, height];
+        let window = crate::slfg::WindowFrame {
+            hwnd: p.hwnd.0 as usize,
+            epoch: crate::slfg::window_epoch(),
+            client: shown_client_size(),
+        };
+        let viewport = crate::planes::aspect_viewport_for_client(size, window.client);
+        // The compositor and Streamline use the same snapshot of the window.
+        let whole = own == (width, height) && !crate::planes::exposure_active() && viewport.is_none();
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        let before_hud = if streamline { crate::hudless::presented(texture) } else { None };
+        let separate_color = streamline
+            && crate::dlssfg::asked_count() != 0
+            && !crate::slfg::menu_open()
+            && window.client.is_some()
+            && !fg_window_busy(window.hwnd);
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
@@ -17365,6 +17410,8 @@ impl Host {
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
+            let mut fg_scene = None;
+            let mut fg_ui = None;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
@@ -17373,26 +17420,80 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            let mut scene_drawn = whole;
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    scene_drawn = crate::planes::record_in(self, list, &back, size, format, texture, format, false, viewport);
+                }
+            }
+            let overlay_shown = crate::overlay::shown();
+            if separate_color && scene_drawn {
+                if !over.is_empty() {
+                    if let Some(scene) = FgColor::target(&mut p.fg_scene, size, format) {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.ResourceBarrier(&[transition(&scene, FgColor::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(&scene, &back);
+                        list.ResourceBarrier(&[transition(&scene, D3D12_RESOURCE_STATE_COPY_DEST, FgColor::REST)]);
+                        copy.keep(&scene);
+                        fg_scene = Some(scene);
+                    }
+                } else if let Some(source) = &before_hud
+                    && let Some(scene) = FgColor::target(&mut p.fg_scene, size, format)
+                {
+                    list.ResourceBarrier(&[
+                        transition(source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                        transition(&scene, FgColor::REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    ]);
+                    let drawn = crate::planes::record_in(self, list, &scene, size, format, source, format, false, viewport);
+                    list.ResourceBarrier(&[
+                        transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(&scene, D3D12_RESOURCE_STATE_RENDER_TARGET, FgColor::REST),
+                    ]);
+                    copy.keep(&scene);
+                    copy.hold(Box::new(source.clone()));
+                    fg_scene = drawn.then_some(scene);
+                }
+                // An HDR10 backbuffer has only two alpha bits. An overlay
+                // drawn by the layer also has no corresponding title UI plane.
+                if fg_scene.is_some() && !over.is_empty() && !overlay_shown && matches!(
+                    format,
+                    DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                    | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                )
+                    && let Some(ui) = FgColor::target(&mut p.fg_ui, size, format)
+                {
+                    list.ResourceBarrier(&[transition(&ui, FgColor::REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    list.ClearRenderTargetView(self.rtv(0, Some(&ui), None), &[0.0; 4], None);
+                    let mut complete = true;
+                    for plane in &over {
+                        complete &= crate::planes::record_in(self, list, &ui, size, format, &plane.0.texture, plane.1, true, viewport);
+                    }
+                    list.ResourceBarrier(&[transition(&ui, D3D12_RESOURCE_STATE_RENDER_TARGET, FgColor::REST)]);
+                    copy.keep(&ui);
+                    fg_ui = complete.then_some(ui);
+                }
+            }
+            if !over.is_empty() {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record_in(self, list, &back, size, format, &plane.0.texture, plane.1, true, viewport);
                 }
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
@@ -17438,7 +17539,14 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), crate::slfg::PresentFrame {
+                        size,
+                        content: viewport,
+                        window,
+                        scene_drawn,
+                        hudless: fg_scene.as_ref(),
+                        ui: fg_ui.as_ref(),
+                    });
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
@@ -17616,6 +17724,8 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                fg_scene: None,
+                fg_ui: None,
                 hwnd,
                 meter: Meter::new(),
             })
@@ -18587,6 +18697,20 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        match message {
+            WM_ENTERSIZEMOVE => {
+                FG_SIZEMOVE.store(hwnd as usize, Ordering::Release);
+                crate::slfg::window_changed();
+            }
+            WM_EXITSIZEMOVE => {
+                FG_SIZEMOVE.store(0, Ordering::Release);
+                crate::slfg::window_changed();
+            }
+            WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE => crate::slfg::window_changed(),
+            _ => {}
+        }
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -18700,8 +18824,30 @@ impl Borderless {
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
+static FG_SIZEMOVE: AtomicUsize = AtomicUsize::new(0);
+static FG_WINDOW_SWITCH: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn fg_window_busy(hwnd: usize) -> bool {
+    FG_WINDOW_SWITCH.load(Ordering::Acquire)
+        || FG_SIZEMOVE.load(Ordering::Acquire) == hwnd
+        // SAFETY: queries the current presentation window without modifying it.
+        || unsafe { IsIconic(HWND(hwnd as *mut _)) }.as_bool()
+}
+
 fn switch_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // Win32 sends some messages synchronously inside the style/position change.
+    // Publish the transition without calling Streamline from the window thread.
+    struct SwitchingWindow;
+    impl Drop for SwitchingWindow {
+        fn drop(&mut self) {
+            crate::slfg::window_changed();
+            FG_WINDOW_SWITCH.store(false, Ordering::Release);
+        }
+    }
+    FG_WINDOW_SWITCH.store(true, Ordering::Release);
+    crate::slfg::window_changed();
+    let _switching = SwitchingWindow;
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.

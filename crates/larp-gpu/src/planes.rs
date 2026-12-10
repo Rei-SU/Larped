@@ -320,23 +320,37 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
         let w = bw * (buf_ar / win_ar);
         ((bw - w) * 0.5, 0.0, w, bh)
     };
+    // Use the same integer bounds for rasterization and the DLSS-G color tag.
+    let (left, top) = (x.round(), y.round());
     Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
+        TopLeftX: left,
+        TopLeftY: top,
+        Width: ((x + w).round() - left).max(1.0),
+        Height: ((y + h).round() - top).max(1.0),
         MinDepth: 0.0,
         MaxDepth: 1.0,
     })
 }
 
+#[test]
+fn frame_generation_uses_the_scene_rectangle_in_backbuffer_pixels() {
+    let viewport = aspect_viewport_for([1920, 1080], [3440, 1440]).unwrap();
+    assert_eq!(viewport.TopLeftX, 246.0);
+    assert_eq!(viewport.Width, 1428.0);
+    assert_eq!(viewport.Height, 1080.0);
+    assert!(aspect_viewport_for([3440, 1440], [3440, 1440]).is_none());
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    aspect_viewport_for_client(buf, crate::host::shown_client_size())
+}
+
+pub(crate) fn aspect_viewport_for_client(buf: [u32; 2], client: Option<[u32; 2]>) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
         return None;
     }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
+    aspect_viewport_for(buf, client?)
 }
 
 pub(crate) fn record(
@@ -348,6 +362,20 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+) -> bool {
+    record_in(host, list, back, size, format, plane, viewed, blend, aspect_viewport(size))
+}
+
+pub(crate) fn record_in(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    window_viewport: Option<D3D12_VIEWPORT>,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -384,7 +412,6 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
