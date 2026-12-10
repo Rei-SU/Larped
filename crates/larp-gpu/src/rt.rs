@@ -194,6 +194,133 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// The empty TLAS and the UAVs that translated ray-query shaders still bind with RT Off.
+/// The UAVs are committed, zeroed buffers held for the life of the process.
+struct EmptyFallback {
+    empty: ID3D12Resource,
+    empty_gpu: u64,
+    _pool: ID3D12Resource,
+    pool_gpu: u64,
+    _counts: ID3D12Resource,
+    counts_gpu: u64,
+}
+
+// SAFETY: the D3D12 resources are free-threaded and there are no CPU mappings.
+unsafe impl Send for EmptyFallback {}
+// SAFETY: as above.
+unsafe impl Sync for EmptyFallback {}
+
+static EMPTY_FALLBACK: OnceLock<Result<EmptyFallback, &'static str>> = OnceLock::new();
+
+/// Initialize the empty TLAS before title threads can create its descriptors.
+pub fn init_empty_fallback() -> Result<(), &'static str> {
+    if crate::bvh::hooked() {
+        return Err("RT Off cannot initialize after the BVH builder has been hooked");
+    }
+    EMPTY_FALLBACK
+        .get_or_init(make_empty_fallback)
+        .as_ref()
+        .map(|_| ())
+        .map_err(|&error| error)
+}
+
+fn empty_fallback() -> Option<&'static EmptyFallback> {
+    EMPTY_FALLBACK.get()?.as_ref().ok()
+}
+
+/// Whether the explicitly selected RT Off path has initialized successfully.
+pub(crate) fn fallback_active() -> bool {
+    empty_fallback().is_some()
+}
+
+fn fallback_support(software: bool, tier: Option<i32>) -> Result<(), &'static str> {
+    if software {
+        return Err("RT Off requires a hardware adapter for the empty ray-query structure");
+    }
+    if tier.is_none_or(|tier| tier < D3D12_RAYTRACING_TIER_1_1.0) {
+        return Err("RT Off requires DXR tier 1.1 for the empty ray-query structure");
+    }
+    Ok(())
+}
+
+fn make_empty_fallback() -> Result<EmptyFallback, &'static str> {
+    let host = host().ok_or("RT Off: no host D3D12 device")?;
+    let tier = crate::host::raytracing_tier(&host.device);
+    fallback_support(host.is_software(), tier)?;
+    TIER.store(tier.unwrap_or_default() as u64, Ordering::Relaxed);
+    let device = host
+        .device
+        .cast::<ID3D12Device5>()
+        .map_err(|_| "RT Off: no D3D12 ray-tracing device interface")?;
+    let (inputs, info) = empty_inputs(&device);
+    if info.ResultDataMaxSizeInBytes == 0 {
+        return Err("RT Off: the driver could not size the empty TLAS");
+    }
+    let empty = committed_buffer(
+        host,
+        info.ResultDataMaxSizeInBytes,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        "ray tracing fallback structure",
+    )
+    .ok_or("RT Off: could not allocate the empty TLAS")?;
+    let scratch = committed_buffer(
+        host,
+        info.ScratchDataSizeInBytes,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback scratch",
+    )
+    .ok_or("RT Off: could not allocate the empty TLAS scratch buffer")?;
+    // With zero instances, the positions and instance array addresses will never be indexed.
+    let pool = committed_buffer(
+        host,
+        4096,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback positions pool",
+    )
+    .ok_or("RT Off: could not allocate the dummy positions pool")?;
+    let counts_bytes = u64::from(COUNTS_DWORDS) * 4;
+    let counts = committed_buffer(
+        host,
+        counts_bytes,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback counts",
+    )
+    .ok_or("RT Off: could not allocate the query counters")?;
+    crate::host::name(&empty, || "host ray tracing: fallback empty TLAS".into());
+    crate::host::name(&pool, || "host ray tracing: fallback positions pool".into());
+    crate::host::name(&counts, || "host ray tracing: fallback counts".into());
+    build_empty_sync(&host.device, &empty, &scratch, inputs).map_err(|error| {
+        tracing::error!(%error, "host ray tracing: could not build the empty TLAS");
+        "RT Off: could not build the empty TLAS"
+    })?;
+    // SAFETY: plain queries on live resources, all of which stay in EMPTY_FALLBACK.
+    let (empty_gpu, pool_gpu, counts_gpu) = unsafe {
+        (
+            empty.GetGPUVirtualAddress(),
+            pool.GetGPUVirtualAddress(),
+            counts.GetGPUVirtualAddress(),
+        )
+    };
+    tracing::info!(
+        counts_bytes,
+        "host ray tracing: ray queries bound to the empty TLAS"
+    );
+    Ok(EmptyFallback {
+        empty,
+        empty_gpu,
+        _pool: pool,
+        pool_gpu,
+        _counts: counts,
+        counts_gpu,
+    })
+}
+
+fn empty_backing() -> Option<(&'static ID3D12Resource, u64)> {
+    made()
+        .map(|ready| (&ready.empty, ready.empty_gpu))
+        .or_else(|| empty_fallback().map(|fallback| (&fallback.empty, fallback.empty_gpu)))
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -515,8 +642,12 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+fn empty_inputs(
+    device: &ID3D12Device5,
+) -> (
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -525,6 +656,12 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    (inputs, info)
+}
+
+/// The empty top level, built on a list of ours and run now.
+fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+    let (inputs, info) = empty_inputs(device);
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -535,7 +672,20 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
-    // SAFETY: an open list of ours and live buffers.
+    record_empty_build(&l4, &structure, &scratch, inputs);
+    list.keep(&scratch);
+    list.close();
+    host.execute(&[&list]);
+    Some(structure)
+}
+
+fn record_empty_build(
+    list: &ID3D12GraphicsCommandList4,
+    structure: &ID3D12Resource,
+    scratch: &ID3D12Resource,
+    inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) {
+    // SAFETY: an open list and live buffers in the states required for building a TLAS.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
@@ -543,12 +693,49 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.BuildRaytracingAccelerationStructure(&desc, None);
     }
-    list.keep(&scratch);
-    list.close();
-    host.execute(&[&list]);
-    Some(structure)
+}
+
+/// Submit the startup build on a private queue. Keep the allocator and scratch alive until
+/// completion and publish the result only when the regular graphics and compute queues can use it.
+fn build_empty_sync(
+    device: &ID3D12Device,
+    structure: &ID3D12Resource,
+    scratch: &ID3D12Resource,
+    inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> windows::core::Result<()> {
+    // SAFETY: these objects are private to this one startup build. Wait for the fence before
+    // letting the list, allocator or its resources drop.
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList4 =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        record_empty_build(&list, structure, scratch, inputs);
+        list.ResourceBarrier(&[uav_barrier_for(structure)]);
+        list.Close()?;
+        let raw: ID3D12CommandList = list.cast()?;
+        queue.ExecuteCommandLists(&[Some(raw)]);
+        // A null event waits synchronously. A failure after submission ends the process
+        // through the usual GPU failure path while the in-flight objects are still live.
+        queue
+            .Signal(&fence, 1)
+            .and_then(|()| {
+                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+            })
+            .unwrap_or_else(|error| {
+                crate::host::fail(format_args!(
+                    "the empty TLAS build could not be synchronized ({error})"
+                ))
+            });
+        device.GetDeviceRemovedReason()
+    }
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -571,6 +758,17 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed_buffer(host, size, state, what)
+}
+
+/// A committed default-heap UAV buffer. D3D12 zeros its allocation with `D3D12_HEAP_FLAG_NONE`.
+#[track_caller]
+fn committed_buffer(
+    host: &crate::host::Host,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -1195,7 +1393,7 @@ pub(crate) fn released(at: usize, len: usize) {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
+/// what it holds until `list` is reset. `None` before a TLAS is available: the dispatch is
 /// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
@@ -1210,8 +1408,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    let ready = made();
-    let Some(ready) = ready else {
+    let Some(ready) = made() else {
+        if let Some(fallback) = empty_fallback() {
+            list.keep(&fallback.empty);
+            count(hash, P_BOUND_EMPTY);
+            return Some((fallback.empty_gpu, fallback.pool_gpu));
+        }
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1725,15 +1927,15 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Makes the host slot at `at` for the title slot `handle`, which holds a structure view of the
 /// top level at `title`: a structure view of the newest top level built there, else of our empty
-/// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
+/// one. What the slot keeps; `None` before a TLAS is available (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
-            gpu: r.empty_gpu,
+        empty_backing().map(|(resource, gpu)| Shown {
+            resource: resource.clone(),
+            gpu,
             span: None,
             holds: None,
         })
@@ -1850,10 +2052,10 @@ impl Drop for Remake {
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
+/// (an in-place rebuild changes what a top level holds). False before a TLAS is available: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if empty_backing().is_none() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -1927,7 +2129,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 #[cfg(feature = "diagnostics")]
 fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
-    let empty_gpu = made().map(|r| r.empty_gpu);
+    let empty_gpu = empty_backing().map(|(_, gpu)| gpu);
     if let Some(s) = heap_slots().as_ref() {
         for (_, now) in s.by_handle.values() {
             match now {
@@ -1941,14 +2143,18 @@ fn heap_counts() -> [u64; 7] {
     [host, empty, h(H_RETIRED), h(H_RUN), h(H_UNREADY), h(H_DISPATCHES), h(H_NONE_SHOWN)]
 }
 
-/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
+/// The pool's address ([`SLOT_POOL`]); `None` before RT resources are available.
 pub(crate) fn pool() -> Option<u64> {
-    Some(made()?.copies.gpu)
+    made()
+        .map(|ready| ready.copies.gpu)
+        .or_else(|| empty_fallback().map(|fallback| fallback.pool_gpu))
 }
 
 /// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
 pub(crate) fn counters() -> Option<u64> {
-    made().map(|r| r.counts_gpu)
+    made()
+        .map(|ready| ready.counts_gpu)
+        .or_else(|| empty_fallback().map(|fallback| fallback.counts_gpu))
 }
 
 /// A listed program bound with its walks (its translation without queries).
@@ -5117,6 +5323,18 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod live_parts_tests {
     use super::live_parts;
+
+    #[test]
+    fn empty_tlas_requires_dxr_1_1_on_a_hardware_adapter() {
+        use super::{D3D12_RAYTRACING_TIER_1_0, D3D12_RAYTRACING_TIER_1_1, fallback_support};
+
+        let tier_1_0 = Some(D3D12_RAYTRACING_TIER_1_0.0);
+        let tier_1_1 = Some(D3D12_RAYTRACING_TIER_1_1.0);
+        assert!(fallback_support(false, None).is_err());
+        assert!(fallback_support(false, tier_1_0).is_err());
+        assert!(fallback_support(true, tier_1_1).is_err());
+        assert!(fallback_support(false, tier_1_1).is_ok());
+    }
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {

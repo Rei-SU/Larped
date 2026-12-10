@@ -51,6 +51,8 @@ pub enum Target {
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     ScreenEffect(ScreenEffect),
+    /// Whether to build the scene's ray-tracing structures at startup.
+    HardwareRayTracing,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -90,7 +92,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
-            Target::ScreenEffect(_) => Some("on"),
+            Target::ScreenEffect(_) | Target::HardwareRayTracing => Some("on"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -118,6 +120,7 @@ impl Target {
             | Target::HudScale
             | Target::Exposure
             | Target::ScreenEffect(_)
+            | Target::HardwareRayTracing
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -496,6 +499,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "hardware_ray_tracing",
+        page: Page::Picture,
+        label: "Hardware ray tracing",
+        about: "Off uses screen-space approximations for indirect lighting and reflections. Off still requires DXR 1.1. Restart to apply.",
+        target: Target::HardwareRayTracing,
+        choices: SWITCH,
+        when: When::Start("the ray-tracing path is chosen before the title starts"),
+        env: Some("LARP_HW_RT"),
     },
     Setting {
         key: "first_person",

@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -144,6 +145,7 @@ pub use host::{
     on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless, shown_monitor_size,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
+pub use rt::init_empty_fallback;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

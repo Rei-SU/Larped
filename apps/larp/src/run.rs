@@ -194,6 +194,7 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    let hardware_rt = larp_hle::settings::hardware_ray_tracing();
     let resolution = larp_hle::settings::requested_resolution();
     let series_s = matches!(console, Console::SeriesS);
     let ultrawide = resolution.filter(|&size| larp_hle::settings::ultrawide_resolution(size));
@@ -220,7 +221,9 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
-    bvh_builder(&image, &hash)?;
+    if hardware_rt {
+        bvh_builder(&image, &hash)?;
+    }
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
@@ -237,6 +240,10 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    if !hardware_rt {
+        larp_gpu::init_empty_fallback().map_err(anyhow::Error::msg)?;
+        println!("ray tracing    scene tracing disabled; screen-space lighting and reflection fallback enabled");
+    }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());

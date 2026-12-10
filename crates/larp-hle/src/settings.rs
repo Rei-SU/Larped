@@ -550,7 +550,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::ScreenEffect(_) => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::HardwareRayTracing => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -615,7 +615,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::HardwareRayTracing => {}
     }
 }
 
@@ -662,7 +662,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::HardwareRayTracing | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -848,6 +848,13 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// The startup choice after settings have loaded. A launcher override takes priority.
+pub fn hardware_ray_tracing() -> bool {
+    state().as_ref().and_then(|s| {
+        s.opts.iter().find(|o| o.def.target == Target::HardwareRayTracing).and_then(Opt::written)
+    }) != Some(0.0)
 }
 
 pub fn load(path: PathBuf) {
@@ -1237,6 +1244,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudScale
             | Target::Exposure
             | Target::ScreenEffect(_)
+            | Target::HardwareRayTracing
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1283,6 +1291,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudScale
             | Target::Exposure
             | Target::ScreenEffect(_)
+            | Target::HardwareRayTracing
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1513,6 +1522,27 @@ mod tests {
             assert_eq!(parse(setting, "default"), Some(None));
             assert_ne!(parse(setting, "on"), parse(setting, "off"));
         }
+    }
+
+    #[test]
+    fn hardware_ray_tracing_uses_the_running_choice_until_restart() {
+        let setting = SETTINGS.iter().find(|s| s.target == Target::HardwareRayTracing).unwrap();
+        assert_eq!(setting.target.layer_default(), Some("on"));
+        assert!(!setting.target.in_block());
+        let mut opt = Opt {
+            def: setting,
+            wanted: parse(setting, "off").unwrap(),
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        assert!(matches!(opt.when(true), larp_game::settings::When::Start(_)));
+        assert_eq!(opt.written(), None);
+        opt.running = opt.wanted;
+        assert_eq!(opt.written(), Some(0.0));
+        opt.env = Some(("1".to_owned(), 1.0));
+        assert_eq!(opt.written(), Some(1.0));
     }
 
     #[test]

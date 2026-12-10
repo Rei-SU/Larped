@@ -21,6 +21,8 @@ Under **F10 → Display → Resolution**, the 16:9 and ultrawide presets apply a
 
 If you need to set the NVIDIA shader heap, run `Configure.cmd -SetShaderHeapMB 2048` for a card with at least 12 GB VRAM. Use `1024` for an 8–10 GB card. Larped can request administrator approval when applying the profile.
 
+**F10 → Display → Lighting → Hardware ray tracing** defaults to On. Off uses a screen-space fallback for indirect lighting and reflections and takes effect after a restart. In the classic layout, the option is under **Picture**. The fallback still requires DXR 1.1. Estimated lighting and reflections can differ from the hardware RT view, especially indoors and for objects outside the frame.
+
 ## First launch and shader cache
 
 The FULL archive includes compiled replacement shaders. On first launch, Larped translates the game's shaders and your graphics driver builds pipelines. The menu may hold input while this runs. Larped saves the results locally in `cache` and reuses compatible entries on later launches. An update that changes shader translation can trigger another warm-up.

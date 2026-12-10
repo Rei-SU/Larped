@@ -17943,6 +17943,18 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// Software and remote adapters are unsuitable for the empty DXR structure.
+    pub(crate) fn is_software(&self) -> bool {
+        self.adapter
+            .as_ref()
+            // SAFETY: a plain query of a live adapter.
+            .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .is_some_and(|desc| {
+                desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+                    || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c)
+            })
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter

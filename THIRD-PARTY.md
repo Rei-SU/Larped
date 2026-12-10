@@ -7,3 +7,5 @@ Larped's source is distributed under the GPL-3.0-or-later. The runtime component
 - [dlssg_for_sm86 0.4.3-bugfix](https://github.com/sdli1995/dlssg_for_sm86/releases/tag/0.4.3-bugfix) by sdli1995 and contributors. The included SM86 license and third-party notices identify the proxy, backend, kernel pack, and runtime.
 
 The Microsoft, NVIDIA, and SM86 runtime files are bundled alongside Larped. Their license terms apply to those components.
+
+The RT Off mode adapts the empty acceleration structure and screen-space lighting fallback from [MiniXS](https://github.com/Androtim/MiniXS/tree/8a58d63b2cd66435ad793b5ccfa008dedda8e1a0) by Androtim and contributors, under GPL-3.0-or-later. The source retains the fallback's original contributor credits.
