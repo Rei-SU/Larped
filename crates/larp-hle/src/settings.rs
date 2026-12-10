@@ -549,6 +549,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::ScreenEffect(_) => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -598,6 +599,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::ScreenEffect(effect) => crate::screenfx::set(effect, value == Some(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -655,6 +657,7 @@ fn ours_status(target: Target) -> String {
             larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::ScreenEffect(_) => crate::screenfx::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -1233,6 +1236,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ScreenEffect(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1278,6 +1282,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ScreenEffect(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1497,6 +1502,18 @@ mod tests {
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+
+    #[test]
+    fn screen_effects_are_independent_live_switches_defaulting_to_the_title() {
+        for key in ["film_grain", "vignette"] {
+            let setting = SETTINGS.iter().find(|setting| setting.key == key).unwrap_or_else(|| panic!("{key} is missing"));
+            assert_eq!(setting.when, larp_game::settings::When::Now);
+            assert!(!setting.target.in_block());
+            assert_eq!(setting.target.layer_default(), Some("on"));
+            assert_eq!(parse(setting, "default"), Some(None));
+            assert_ne!(parse(setting, "on"), parse(setting, "off"));
+        }
+    }
 
     #[test]
     fn texture_quality_levels_keep_existing_mip_preferences() {

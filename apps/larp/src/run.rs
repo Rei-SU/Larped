@@ -240,6 +240,10 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if hash.as_str() == crate::hooks::RETAIL_BUILD {
+        // SAFETY: this is the checked retail image, before its threads start.
+        unsafe { larp_hle::screenfx::install(image.base()) };
+    }
     let live_resolution = crate::live_resolution::install(&hash, image.base(), series_s, resolution)?;
     if !live_resolution {
         if let Some(size) = ultrawide {

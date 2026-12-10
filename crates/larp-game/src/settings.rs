@@ -22,6 +22,13 @@ pub enum Kind {
     F32,
 }
 
+/// Post-processing effects that can be suppressed independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    FilmGrain,
+    Vignette,
+}
+
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -43,6 +50,7 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    ScreenEffect(ScreenEffect),
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -82,6 +90,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::ScreenEffect(_) => Some("on"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -108,6 +117,7 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ScreenEffect(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -518,6 +528,26 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "Off removes film grain from the game's post-processing. On follows the game's look. Applies live.",
+        target: Target::ScreenEffect(ScreenEffect::FilmGrain),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Off removes the game's corner vignette and screen-edge gradients. On follows the game's look. Applies live.",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::Now,
         env: None,
     },
     Setting {
